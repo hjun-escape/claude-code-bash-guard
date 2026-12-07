@@ -70,5 +70,6 @@
     ],
     "read_tools": []
   },
-  "strict": false
+  "strict": false,
+  "allow_writes": []
 }

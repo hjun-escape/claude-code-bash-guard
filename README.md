@@ -82,7 +82,7 @@ With permissions bypassed, in `dontAsk`, or with no mode, nothing else checks, s
 
 ## Configuration
 
-`prod-guard.json` is read from `~/.claude/`, the project's `.claude/` and the path in `PROD_GUARD_CONFIG`; lists are combined, so a project file can add PROD facts but never remove them. An unknown key or a file that doesn't parse makes every command ask until it's fixed (a typo must not quietly switch a check off). [prod-guard.schema.json](prod-guard.schema.json) gives editors completion.
+`prod-guard.json` is read from `~/.claude/`, the project's `.claude/` and the path in `PROD_GUARD_CONFIG`; lists are combined, so a project file can add PROD facts but never remove them (`allow_writes`, which loosens the file rules, is the exception). An unknown key or a file that doesn't parse makes every command ask until it's fixed (a typo must not quietly switch a check off). [prod-guard.schema.json](prod-guard.schema.json) gives editors completion.
 
 | Key | Meaning |
 |---|---|
@@ -100,6 +100,7 @@ With permissions bypassed, in `dontAsk`, or with no mode, nothing else checks, s
 | `supabase.prod_project_refs` | Project refs (`--project-ref`, else the linked `supabase/.temp/project-ref`) |
 | `mcp.prod_servers`, `mcp.read_tools` | MCP server names whose tools act on PROD, and extra tool names to treat as reads |
 | `trusted_scripts` | SHA-256s of scripts you've read whose variable-named commands may pass |
+| `allow_writes` | Glob patterns (`*` crosses folders) for secret or lock files the agent may write anyway, such as a `.env` copied into a new worktree: `"wt/*/.env"`. A relative pattern is matched against the path relative to the project folder; an absolute or `~/` pattern against the absolute path. Case-sensitive. **The one setting that loosens a rule:** it lifts the secret- and lock-file blocks for the paths it names and nothing else (the `stacks-map.js` `force: true` rule stays), and like every list it adds up across files, so a project file can loosen it too. Keep it narrow |
 | `strict` | `true`: also ask on two known gaps, a push whose flag or branch is in a variable and an env file sourced from a path the guard can't read. For permissions-bypassed setups; a project can turn it on, not off |
 
 Environment variables add to the file: `PROD_GUARD_PROD_ACCOUNT`, `PROD_GUARD_PROTECTED_REPO`, `PROD_GUARD_PROD_ON_MERGE`, `PROD_GUARD_TRUSTED_SCRIPTS` (comma-separated), `PROD_GUARD_STRICT=1`. `PROD_GUARD_LOG=path` logs every ask and block; `PROD_GUARD_LOG_ONLY=1` logs without enforcing. The pre-1.0 `BASH_GUARD_*` names still work.
@@ -132,7 +133,7 @@ Requires Python 3.10+, `jq` and, for merge states, the GitHub CLI. `prod-guard.s
 ## Tested like production code
 
 ```bash
-python3 test_prod_guard.py      # 534 cases
+python3 test_prod_guard.py      # 548 cases
 python3 mutate_prod_guard.py    # 202 mutants, all killed
 ```
 

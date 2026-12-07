@@ -1,6 +1,6 @@
 {
   "name": "prod-guard",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Let your agent read production; ask before it changes it. A PreToolUse hook that parses each Bash command and asks before PROD writes, deploys, releases and shared-history changes.",
   "author": { "name": "hjun-escape", "url": "https://github.com/hjun-escape" },
   "homepage": "https://github.com/hjun-escape/prod-guard",

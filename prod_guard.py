@@ -58,7 +58,7 @@ CONFIG_KEYS = {"aws": {"prod_accounts", "prod_profiles"}, "kubernetes": {"prod_c
                "pulumi": {"prod_stacks"}, "docker": {"prod_images"}, "supabase": {"prod_project_refs"},
                "mcp": {"prod_servers", "read_tools"},
                "terraform": {"prod_workspaces", "prod_dirs"}, "databases": {"prod_hosts", "prod_url_vars"},
-               None: {"protected_repos", "prod_on_merge", "trusted_scripts", "deploy_commands"}}
+               None: {"protected_repos", "prod_on_merge", "trusted_scripts", "deploy_commands", "allow_writes"}}
 ENV_LISTS = {("aws", "prod_accounts"): "PROD_ACCOUNT", (None, "protected_repos"): "PROTECTED_REPO",
              (None, "prod_on_merge"): "PROD_ON_MERGE", (None, "trusted_scripts"): "TRUSTED_SCRIPTS"}  # PROD_GUARD_<name>
 
@@ -817,8 +817,29 @@ def lock_restores(name, args, targets, cur_dir, copies):
     return targets
 
 
-def check_writes(targets, raw, deny):
+def write_allowed(path, cur_dir):
+    """allow_writes: glob patterns (`*` crosses folders) for secret or lock files the agent may write, such as a .env
+    copied into a new worktree. A relative pattern is matched against the path relative to the project folder
+    ($CLAUDE_PROJECT_DIR); an absolute or ~/ pattern against the absolute path. Case-sensitive, so it never allows
+    more than it names. The one setting that loosens a rule: keep it narrow."""
+    if not ALLOW_WRITES:
+        return False
+    full = os.path.normpath(resolve(cur_dir or os.getcwd(), os.path.expanduser(path)))
+    project = os.path.normpath(os.environ.get("CLAUDE_PROJECT_DIR") or "")
+    rel = os.path.relpath(full, project) if project not in ("", ".") and full.startswith(project + os.sep) else None
+    for pattern in ALLOW_WRITES:
+        pattern = os.path.expanduser(pattern)
+        if os.path.isabs(pattern) and fnmatch.fnmatchcase(full, pattern):
+            return True
+        if not os.path.isabs(pattern) and rel is not None and fnmatch.fnmatchcase(rel, pattern):
+            return True
+    return False
+
+
+def check_writes(targets, raw, deny, cur_dir=None):
     for t in targets:
+        if (SECRET_FILE.search(t) or LOCK_FILE.search(t)) and write_allowed(t, cur_dir):
+            continue  # allow_writes names it (the stacks-map rule below never applies to these names)
         if SECRET_FILE.search(t):
             deny.append(f"BLOCK: {t} looks like a secrets/credential file. Don't write it with Claude (through "
                         "Bash, Edit or Write) — ask the user to change it manually.")
@@ -1398,7 +1419,7 @@ def decide_tool(tool, tool_input, cwd, mode=None):
     if tool in EDIT_TOOLS:
         path = str(tool_input.get(EDIT_TOOLS[tool]) or "")
         text = "\n".join(tool_strings({k: v for k, v in tool_input.items() if k != EDIT_TOOLS[tool]}))
-        check_writes([path], text, deny)
+        check_writes([path], text, deny, cwd)
     elif tool.startswith("mcp__"):
         check_mcp(tool, tool_input, ask)
     if deny:
@@ -1411,7 +1432,7 @@ def configure(cfg):
     global CONFIG, PROD_ACCOUNTS, PROD_PROFILES, PROTECTED_REPOS, PROD_ON_MERGE, TRUSTED_SCRIPTS, KUBE_PROD_CONTEXTS
     global TF_PROD_WORKSPACES, TF_PROD_DIRS, DB_PROD_HOSTS, DB_PROD_URL_VARS, DEPLOY_COMMANDS, PROD_CREDENTIAL, PROD_TEXT
     global GCP_PROD_PROJECTS, PULUMI_PROD_STACKS, DOCKER_PROD_IMAGES, SUPABASE_PROD_REFS, MCP_PROD_SERVERS
-    global MCP_READ_TOOLS, STRICT
+    global MCP_READ_TOOLS, STRICT, ALLOW_WRITES
     CONFIG = cfg
     aws, kube, tf, db = (cfg.get(k, {}) for k in ("aws", "kubernetes", "terraform", "databases"))
     PROD_ACCOUNTS, PROD_PROFILES = aws.get("prod_accounts", []), aws.get("prod_profiles", [])
@@ -1429,6 +1450,7 @@ def configure(cfg):
     MCP_PROD_SERVERS = cfg.get("mcp", {}).get("prod_servers", [])
     MCP_READ_TOOLS = set(cfg.get("mcp", {}).get("read_tools", []))
     STRICT = bool(cfg.get("strict")) or setting("STRICT") == "1"
+    ALLOW_WRITES = cfg.get("allow_writes", [])
     # Credential SELECTION of PROD in code (profile_name=…, AWS_PROFILE=…, --profile …, fromIni({profile: …})): the
     # value holds a PROD account id, or is a PROD profile name. A bare mention of the account id is data, not use.
     choose = r"(?:profile_name|profile|AWS_PROFILE|AWS_DEFAULT_PROFILE|--profile|--aws-profile)[\"'\]\s]*[:=,]?\s*[\"']?"
@@ -1481,7 +1503,7 @@ def analyze(cmd, cwd, depth=0, env0=None, from_disk=False, prod_keys=False, trus
         words, redirects = split_redirects(seg)
         name, args, assigns = command_of(words)
         targets = write_targets(name, args, redirects)
-        check_writes(lock_restores(name, args, targets, cur_dir, lock_copies), cmd, deny)
+        check_writes(lock_restores(name, args, targets, cur_dir, lock_copies), cmd, deny, cur_dir)
         body = next((bodies.get(int(h.group(1))) for h in map(HEREDOC_TOKEN.fullmatch, words) if h), None)
         if body is not None:  # remember what this segment writes to files, in case a later segment runs it
             written.update((resolve(cur_dir, t), body) for t in targets)
@@ -1976,6 +1998,7 @@ def doctor():
              ("terraform.prod_dirs", TF_PROD_DIRS), ("databases.prod_hosts", DB_PROD_HOSTS),
              ("databases.prod_url_vars", DB_PROD_URL_VARS), ("protected_repos", sorted(PROTECTED_REPOS)),
              ("prod_on_merge", sorted(":".join(x) for x in PROD_ON_MERGE)), ("deploy_commands", DEPLOY_COMMANDS),
+             ("allow_writes (loosens)", ALLOW_WRITES),
              ("trusted_scripts", [f"{len(TRUSTED_SCRIPTS)} pinned"])]
     for name, values in facts:
         print(f"  {name:28} {', '.join(values) if values else '-'}")

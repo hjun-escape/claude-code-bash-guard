@@ -10,7 +10,7 @@ HOOKS = pathlib.Path(__file__).resolve().parent
 src = (HOOKS / "prod_guard.py").read_text()
 mutants = {
     "aws non-read ops allowed": ('    ask.append(f"`aws {service} {op}` against the PROD account")', "    pass"),
-    "Bash write guard removed": ("def check_writes(targets, raw, deny):\n", "def check_writes(targets, raw, deny):\n    return\n"),
+    "Bash write guard removed": ("def check_writes(targets, raw, deny, cur_dir=None):\n", "def check_writes(targets, raw, deny, cur_dir=None):\n    return\n"),
     "gh release gate removed": ('"delete-asset"):\n        ask.append', '"delete-asset"):\n        pass  # ask.append'),
     "git force gate removed": ("        if force:\n            ask.append", "        if False:\n            ask.append"),
     "prod write gate removed": ("            elif WRITE_CODE.search(code):", "            elif False:"),
@@ -202,7 +202,7 @@ mutants = {
     "linked supabase ref not read": ('        ref = (read_small(os.path.join(d, "supabase", ".temp", "project-ref")) or "").strip() or None', "        ref = None"),
     "supabase --local asks": (' or "--local" in flags or', " or"),
     "local db reset asks": (' or (pos[:2] == ["db", "reset"] and "--linked" not in flags):', ":"),
-    "edit tools unchecked": ("        check_writes([path], text, deny)", "        pass"),
+    "edit tools unchecked": ("        check_writes([path], text, deny, cwd)", "        pass"),
     "mcp unchecked": ("        check_mcp(tool, tool_input, ask)", "        pass"),
     "mcp servers ignored": ("    if not prod_name(server, MCP_PROD_SERVERS):\n        return", "    if True:\n        return"),
     "mcp reads ask": ("    if name in MCP_READ_TOOLS or (words[0] in MCP_READ_VERBS", "    if False and (words[0] in MCP_READ_VERBS"),
@@ -216,6 +216,11 @@ mutants = {
     "init --write replaces the file": ("    merged = merge_config(json.loads(json.dumps(existing)), proposal, target)", "    merged = merge_config({}, proposal, target)"),
     "mcp write words ignored": (" and not MCP_WRITE_WORDS.intersection(words))", ")"),
     "file rules case-sensitive": ('r"|\\.(pem|p12|keystore|jks)$|/certs/)", re.I)', 'r"|\\.(pem|p12|keystore|jks)$|/certs/)")'),
+    "allow_writes ignored": ("            continue  # allow_writes names it", "            pass  # allow_writes names it"),
+    "relative patterns match any folder": ("and rel is not None and fnmatch.fnmatchcase(rel, pattern):", "and fnmatch.fnmatchcase(os.path.basename(full), os.path.basename(pattern)):"),
+    "absolute patterns ignored": ("        if os.path.isabs(pattern) and fnmatch.fnmatchcase(full, pattern):\n            return True", "        if False:\n            return True"),
+    "~ in patterns not expanded": ("        pattern = os.path.expanduser(pattern)\n", "        pass\n"),
+    "project folder ignored": ("    rel = os.path.relpath(full, project) if", "    rel = None if True else os.path.relpath(full, project) if"),
 }
 scratch = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="pguard-mutants-"))
 survivors = 0

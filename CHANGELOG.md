@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.2.0
+
+- **`allow_writes`**: glob patterns for secret or lock files the agent may write anyway, such as a `.env` copied into a
+  new worktree (`"wt/*/.env"`). Relative patterns are project-relative, absolute and `~/` patterns absolute, and matching
+  is case-sensitive. It lifts the secret- and lock-file blocks for those paths only, through Bash, Edit and Write; the
+  `stacks-map.js` `force: true` rule stays. It's the one setting that loosens a rule, so `doctor` labels it.
+- README: what the plugin reads, runs and sends (`gh` is its only network access).
+
 ## 1.1.0
 
 - **`init`** (`/prod-guard:init`): drafts `prod-guard.json` from PROD-named AWS profiles and their account ids, kube
