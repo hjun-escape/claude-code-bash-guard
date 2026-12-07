@@ -35,19 +35,77 @@ on-disk scripts that merely SUPPORT prod flagged `ruff`, `cmp` and `--stage dev`
 `<(…)` were mis-parsed; blocking every command it couldn't read cost agents a retry each, which auto mode's classifier
 makes unnecessary. A hook "ask" prompts even in auto mode and even when an allow rule like Bash(gh *) matches.
 """
+import argparse
+import glob
 import hashlib
 import itertools
 import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
+import time
 
-PROD_ACCOUNT = os.environ.get("BASH_GUARD_PROD_ACCOUNT", "111111111111")
-# Credential SELECTION of the prod account (profile_name=…, AWS_PROFILE=…, --profile …, fromIni({profile: …})).
-PROD_CREDENTIAL = re.compile(
-    r"(?:profile_name|profile|AWS_PROFILE|AWS_DEFAULT_PROFILE|--profile|--aws-profile)[\"'\]\s]*[:=,]?\s*[\"']?[^\"'\s,)]*" + PROD_ACCOUNT)
+# --- What PROD means for your project --------------------------------------------------------------------------------
+# Merged from ~/.claude/bash-guard.json, the project's .claude/bash-guard.json ($CLAUDE_PROJECT_DIR), the file named by
+# BASH_GUARD_CONFIG, and the BASH_GUARD_* variables. Lists are unioned, so a project file can add PROD facts but never
+# remove them. A file that doesn't parse, or an unknown key (a typo would silently disable a check), raises, and
+# bash-guard.sh asks on a crash. `bash_guard.py doctor` shows what was loaded.
+CONFIG_KEYS = {"aws": {"prod_accounts", "prod_profiles"}, "kubernetes": {"prod_contexts"},
+               "terraform": {"prod_workspaces", "prod_dirs"}, "databases": {"prod_hosts", "prod_url_vars"},
+               None: {"protected_repos", "prod_on_merge", "trusted_scripts", "deploy_commands"}}
+ENV_LISTS = {("aws", "prod_accounts"): "BASH_GUARD_PROD_ACCOUNT", (None, "protected_repos"): "BASH_GUARD_PROTECTED_REPO",
+             (None, "prod_on_merge"): "BASH_GUARD_PROD_ON_MERGE", (None, "trusted_scripts"): "BASH_GUARD_TRUSTED_SCRIPTS"}
+PROD_SENTINEL = "<prod>"  # a profile the guard knows is PROD without knowing its name (a sourced env file, PROD keys)
+NEVER = re.compile(r"(?!)")
+
+
+def config_paths():
+    paths = [os.path.join(os.path.expanduser("~"), ".claude", "bash-guard.json")]
+    if os.environ.get("CLAUDE_PROJECT_DIR"):
+        paths.append(os.path.join(os.environ["CLAUDE_PROJECT_DIR"], ".claude", "bash-guard.json"))
+    if os.environ.get("BASH_GUARD_CONFIG"):
+        paths.append(os.environ["BASH_GUARD_CONFIG"])
+    return paths
+
+
+def merge_config(cfg, extra, where="config"):
+    if not isinstance(extra, dict):
+        raise ValueError(f"bash-guard {where}: expected a JSON object")
+    for key, value in extra.items():
+        if isinstance(value, dict) and key in CONFIG_KEYS:
+            for sub, items in value.items():
+                if sub not in CONFIG_KEYS[key] or not isinstance(items, list):
+                    raise ValueError(f"bash-guard {where}: unknown key or non-list value {key}.{sub}")
+                bucket = cfg.setdefault(key, {})
+                bucket[sub] = list(dict.fromkeys(bucket.get(sub, []) + [str(x) for x in items]))
+        elif key in CONFIG_KEYS[None] and isinstance(value, list):
+            cfg[key] = list(dict.fromkeys(cfg.get(key, []) + [str(x) for x in value]))
+        elif key != "$schema":
+            raise ValueError(f"bash-guard {where}: unknown key or wrong type: {key}")
+    return cfg
+
+
+def load_config():
+    cfg, found = {}, []
+    for path in config_paths():
+        if os.path.isfile(path):
+            with open(path, encoding="utf-8") as fh:
+                merge_config(cfg, json.load(fh), path)
+            found.append(path)
+    for (section, key), var in ENV_LISTS.items():
+        values = [v.strip() for v in os.environ.get(var, "").split(",") if v.strip()]
+        if values:
+            merge_config(cfg, {section: {key: values}} if section else {key: values}, var)
+    cfg["_files"] = found
+    return cfg
+
+
+def word_alternation(words):
+    """A regex alternation matching each word whole (not inside a longer name: `prod` doesn't match `nonprod`)."""
+    return [r"(?<![\w.@/-])" + re.escape(w) + r"(?![\w.@-])" for w in words if w]
 HEREDOC_TOKEN = re.compile(r"__HEREDOC_(\d+)__")
 INTERPRETER = re.compile(r"^(python[\d.]*|node|bash|sh|zsh|ruby|perl|deno|bun|tsx|ts-node)$")
 SHELLS = {"bash", "sh", "zsh", "dash", "ksh"}  # their -c string / heredoc / script is re-checked as a command line
@@ -67,12 +125,9 @@ WRITE_CODE = re.compile(
     r"|\baws\s+[a-z0-9-]+\s+(?!(?:describe|get|list|lookup|search|filter|batch-get|head|query|scan|tail|wait|ls|help)"
     r"[a-z-]*\b)[a-z]+-[a-z-]+|\baws\s+s3\s+(?:cp|mv|rm|sync|mb|rb)\b"
     r"|\brequests\.(?:post|put|patch|delete)\s*\(")
-WEB_REPO = os.environ.get("BASH_GUARD_PROTECTED_REPO", "web_app")  # main deploys to PROD
-# Other merges that ship to users by themselves, as repo:branch pairs (a public site published from main, say):
-# BASH_GUARD_PROD_ON_MERGE="site:main,docs:gh-pages"; a bare repo name means its main. A green merge (merge state CLEAN)
-# anywhere else passes, on the assumption that PROD ships by release (which asks); red, pending or unknown checks ask.
-PROD_ON_MERGE = {tuple(x.strip().split(":", 1)) if ":" in x else (x.strip(), "main")
-                 for x in os.environ.get("BASH_GUARD_PROD_ON_MERGE", "").split(",") if x.strip()}
+# protected_repos: repos whose `main` deploys to PROD (pushes and merges into it always ask). prod_on_merge: other
+# repo:branch pairs whose merges ship to users by themselves (a site published from main); a bare name means its main.
+# A green merge (merge state CLEAN) anywhere else passes, on the assumption that PROD ships by release (which asks).
 # Branches others build on or deploy from: a --force-with-lease to one still asks (a lease protects only the pusher's
 # view of the branch); to any other branch it is a routine rebase push and passes.
 SHARED_BRANCHES = {"main", "master", "dev", "develop", "staging", "production", "prod", "release", "gh-pages"}
@@ -593,8 +648,7 @@ def check_aws(args, profile_env, ask):
             continue
         pos.append(t)
         i += 1
-    chosen = explicit if explicit is not None else (profile_env or "")
-    is_prod = PROD_ACCOUNT in chosen or bool(UNREADABLE.search(chosen))
+    is_prod = is_prod_profile(explicit if explicit is not None else (profile_env or ""))
     if not is_prod or not pos:
         return
     service, op = pos[0], (pos[1] if len(pos) > 1 else "")
@@ -644,8 +698,8 @@ def check_gh(args, cur_dir, ask):
         info = gh_lookup(["pr", "view", *pos[2:3], "--json", "baseRefName,mergeStateStatus", "-q",
                           '.baseRefName + " " + .mergeStateStatus'], repo, cur_dir)
         base, state = info.split(" ", 1) if info and " " in info else (None, None)
-        if target == WEB_REPO and base in (None, "main"):
-            ask.append(f"`gh pr merge` into {WEB_REPO} {base or '(base unknown)'} — its main deploys "
+        if target in PROTECTED_REPOS and base in (None, "main"):
+            ask.append(f"`gh pr merge` into {target} {base or '(base unknown)'} — its main deploys "
                        "to PROD")
         elif state != "CLEAN" or not base or (target, base) in PROD_ON_MERGE:
             ask.append(f"`gh pr merge` into {target or 'this repo'} {base or '(base unknown)'}: GitHub enforces "
@@ -699,10 +753,10 @@ def check_git(args, cur_dir, ask):
             ask.append("`git push` with force/delete rewrites or deletes remote history")
         if "--no-verify" in flags:
             ask.append("`git push --no-verify` skips hooks")
-        if repo_name(d) == WEB_REPO:
+        if repo_name(d) in PROTECTED_REPOS:
             dests = [dest_of(r, d) for r in pos[1:]] or [current_branch(d) or ""]
             if "main" in dests:
-                ask.append(f"push to {WEB_REPO} main = PROD deploy (push to a non-main branch instead)")
+                ask.append(f"push to {repo_name(d)} main = PROD deploy (push to a non-main branch instead)")
     elif sub == "commit":
         if "--no-verify" in rest or any("n" in s for s in shorts):
             ask.append("`git commit --no-verify` skips hooks")
@@ -790,7 +844,7 @@ def prod_selection(scoped, args):
         elif a.startswith(("--profile=", "--aws-profile=")):
             prof = a.split("=", 1)[1]
     if prof:
-        return "prod" if PROD_ACCOUNT in prof or UNREADABLE.search(prof) else "nonprod"
+        return "prod" if is_prod_profile(prof) else "nonprod"
     stage = next((args[i + 1] for i, a in enumerate(args[:-1]) if a == "--stage"), None) or next(
         (a.split("=", 1)[1] for a in args if a.startswith("--stage=")), None)
     if stage:
@@ -858,8 +912,7 @@ TRUSTED_SCRIPTS = {
     "0f244a12e146393c552ba62069d3eedcc85cb3f76de67b01f4e11219e5ebbcd8":
         "superpowers 7.0.2 skills/subagent-driven-development/scripts/task-brief (read 2026-12-07)",
 }
-TRUSTED_SCRIPTS.update((h.strip(), "BASH_GUARD_TRUSTED_SCRIPTS")
-                       for h in os.environ.get("BASH_GUARD_TRUSTED_SCRIPTS", "").split(",") if h.strip())
+DEFAULT_TRUSTED = dict(TRUSTED_SCRIPTS)
 
 
 def _export_credentials(m, text):
@@ -867,7 +920,7 @@ def _export_credentials(m, text):
     if ("profile" not in opts or opts.get("format", "env") not in ("env", "env-no-export")
             or not command_start(text, m.start())):
         return m.group(0)  # not the idiom (or inside quotes, where it would only print the keys): the usual checks
-    return PROD_KEYS_MARKER if PROD_ACCOUNT in opts["profile"] else ":"
+    return PROD_KEYS_MARKER if is_prod_profile(opts["profile"]) else ":"
 
 
 def command_start(text, pos):
@@ -987,6 +1040,190 @@ def writes_stacks_map(cmd):
     return bool(direct or via_var)
 
 
+
+def is_prod_profile(value):
+    """An AWS profile or credential value that selects PROD: a configured account id inside it, a configured profile
+    name exactly, the sentinel, or a value the guard can't read (`$P`, `$(…)`), which may be PROD."""
+    v = value or ""
+    return (v == PROD_SENTINEL or any(a in v for a in PROD_ACCOUNTS) or v in PROD_PROFILES
+            or bool(UNREADABLE.search(v)))
+
+
+def prod_name(value, names):
+    """A configured PROD name (kube context, terraform workspace): exactly one of them, or one the guard can't read."""
+    return bool(value) and (value in names or bool(UNREADABLE.search(value)))
+
+
+# --- Kubernetes / Helm: writes against a PROD context ask; reads pass. The context is --context / --kube-context, else
+# the last `kubectl config use-context` on the line, else the current-context of $KUBECONFIG or ~/.kube/config.
+# Under PROD AWS credentials (EKS) the cluster counts as PROD whatever its context is called.
+KUBE_USED = "KUBECTX=used"  # an env key no command can set (keys never hold "="): a context this line switched to
+KUBE_VALUE_OPTS = {"-n", "--namespace", "--context", "--kube-context", "--kubeconfig", "--cluster", "--user", "-s",
+                   "--server", "--token", "-l", "--selector", "-o", "--output", "-f", "--filename", "-c", "--container",
+                   "--as", "--as-group", "--request-timeout", "-L", "--label-columns", "--field-selector", "-k",
+                   "--kustomize", "--sort-by", "--template", "-p", "--patch", "--type", "--replicas", "--image",
+                   "--timeout", "--since", "--tail", "--to-revision", "--values", "--set", "--set-string", "--version",
+                   "--repo"}
+KUBE_READS = {"get", "describe", "logs", "top", "explain", "api-resources", "api-versions", "version", "cluster-info",
+              "diff", "events", "wait", "completion", "options", "help", "config", "kustomize", "plugin"}
+HELM_READS = {"list", "ls", "status", "get", "history", "hist", "show", "inspect", "template", "search", "repo",
+              "version", "env", "lint", "dependency", "dep", "plugin", "completion", "help", "verify", "pull", "fetch",
+              "package", "diff"}
+
+
+def current_kube_context(scoped, kubeconfig=None):
+    path = kubeconfig or scoped.get("KUBECONFIG") or os.environ.get("KUBECONFIG") or os.path.join(
+        os.path.expanduser("~"), ".kube", "config")
+    path = path.split(os.pathsep)[0]
+    if UNREADABLE.search(path):
+        return path  # a kubeconfig the guard can't name: unknown, so possibly PROD
+    m = re.search(r"^current-context:\s*[\"']?([^\"'\n]+?)[\"']?\s*$", read_small(path) or "", re.M)
+    return m.group(1) if m else None
+
+
+def check_kube(name, args, scoped, prod_creds, ask):
+    if not (KUBE_PROD_CONTEXTS or prod_creds):
+        return
+    pos, _, values = positionals(args, KUBE_VALUE_OPTS)
+    ctx = values.get("--context") or values.get("--kube-context")
+    if ctx is None:
+        ctx = scoped.get(KUBE_USED) or current_kube_context(scoped, values.get("--kubeconfig"))
+    if not pos or not (prod_creds or prod_name(ctx, KUBE_PROD_CONTEXTS)):
+        return
+    verb, sub = pos[0], (pos[1] if len(pos) > 1 else "")
+    if name == "helm":
+        read = verb in HELM_READS
+    else:
+        read = (verb in KUBE_READS or (verb == "rollout" and sub in ("status", "history"))
+                or (verb == "auth" and sub in ("can-i", "whoami")))
+    if not read:
+        ask.append(f"`{name} {verb}` against the PROD context {ctx or '(PROD credentials)'}")
+
+
+def kube_use_context(name, args):
+    pos = positionals(args, KUBE_VALUE_OPTS)[0]
+    return pos[2] if name in ("kubectl", "oc") and pos[:2] == ["config", "use-context"] and len(pos) > 2 else None
+
+
+# --- Terraform / OpenTofu / Terragrunt: state-changing commands in a PROD workspace or directory ask. The workspace is
+# $TF_WORKSPACE, else .terraform/environment in the working directory (-chdir=…); PROD AWS credentials count too.
+TF_WRITES = {"apply", "destroy", "import", "taint", "untaint", "force-unlock", "refresh"}
+TF_STATE_WRITES = {"rm", "mv", "push", "replace-provider"}
+
+
+def check_terraform(name, args, scoped, prod_creds, cur_dir, ask):
+    if not (TF_PROD_WORKSPACES or TF_PROD_DIRS or prod_creds):
+        return
+    chdir = next((a.split("=", 1)[1] for a in args if a.startswith("-chdir=")), None)
+    pos = [a for a in args if not a.startswith("-")]
+    if pos[:1] in (["run-all"], ["run"]):  # terragrunt run-all apply
+        pos = pos[1:]
+    if not pos:
+        return
+    verb, sub = pos[0], (pos[1] if len(pos) > 1 else "")
+    if not (verb in TF_WRITES or (verb == "state" and sub in TF_STATE_WRITES) or (verb == "workspace" and sub == "delete")):
+        return
+    d = resolve(cur_dir, chdir) if chdir else cur_dir
+    ws = (scoped.get("TF_WORKSPACE") or os.environ.get("TF_WORKSPACE")
+          or (read_small(os.path.join(d, ".terraform", "environment")) or "default").strip())
+    where = "/" + d.strip("/") + "/"
+    in_dir = any("/" + frag.strip("/") + "/" in where for frag in TF_PROD_DIRS)
+    if prod_creds or prod_name(ws, TF_PROD_WORKSPACES) or in_dir or UNREADABLE.search(chdir or ""):
+        what = f"{verb} {sub}" if verb in ("state", "workspace") else verb
+        ask.append(f"`{name} {what}` in the PROD workspace/directory ({ws}, {d})")
+
+
+# --- Databases: a client pointed at a PROD host asks unless the statements it runs are visible and only read.
+DB_CLIENTS = {"psql", "mysql", "mariadb", "mongosh", "mongo"}
+SQL_WRITE = re.compile(
+    r"\b(?:insert|update|delete|merge|upsert|replace|drop|alter|truncate|create|grant|revoke|vacuum|reindex|cluster"
+    r"|comment\s+on|lock|call|do|refresh\s+materialized|import|load\s+data|copy\s+\S+\s+from)\b|\\copy\s+\S+\s+from", re.I)
+MONGO_WRITE = re.compile(r"\.(?:insert\w*|update\w*|delete\w*|remove|drop\w*|replace\w*|bulkWrite|findOneAnd\w+"
+                         r"|create\w*|rename\w*)\s*\(|\brunCommand\s*\(")
+DB_SQL_OPTS = {"psql": ("-c", "--command"), "mysql": ("-e", "--execute"), "mariadb": ("-e", "--execute"),
+               "mongosh": ("--eval",), "mongo": ("--eval",)}
+DB_FILE_OPTS = {"psql": ("-f", "--file"), "mysql": (), "mariadb": (), "mongosh": ("--file", "-f"), "mongo": ()}
+DB_HOST_ENV = {"psql": ("PGHOST", "DATABASE_URL"), "mysql": ("MYSQL_HOST",), "mariadb": ("MYSQL_HOST",),
+               "mongosh": (), "mongo": ()}
+
+
+def db_is_prod(name, args, scoped):
+    text = " ".join(args)
+    if any(h in text for h in DB_PROD_HOSTS):
+        return True
+    for var in re.findall(r"\$\{?([A-Za-z_]\w*)", text) + list(DB_HOST_ENV.get(name, ())):
+        value = scoped.get(var) or os.environ.get(var) or ""
+        if var in DB_PROD_URL_VARS and (var in text or value) or any(h in value for h in DB_PROD_HOSTS):
+            return True
+    return False
+
+
+def check_db(name, args, scoped, cur_dir, body, ask):
+    if not (DB_PROD_HOSTS or DB_PROD_URL_VARS) or not db_is_prod(name, args, scoped):
+        return
+    code, i, seen_any = [], 0, False
+    while i < len(args):
+        a, nxt = args[i], (args[i + 1] if i + 1 < len(args) else None)
+        key, glued = (a.split("=", 1) + [None])[:2] if a.startswith("--") else (a, None)
+        if key in DB_SQL_OPTS.get(name, ()) or key in DB_FILE_OPTS.get(name, ()):
+            value = glued if glued is not None else nxt
+            seen_any = True
+            if value is None:
+                code.append(None)
+            elif key in DB_FILE_OPTS.get(name, ()):
+                code.append(read_small(resolve(cur_dir, value)))
+            else:
+                code.append(value)
+            i += 1 if glued is not None else 2
+            continue
+        if name in ("mongosh", "mongo") and a.endswith(".js") and not a.startswith("-"):
+            seen_any = True
+            code.append(read_small(resolve(cur_dir, a)))
+        i += 1
+    if body is not None:
+        seen_any = True
+        code.append(body)
+    writes = MONGO_WRITE if name in ("mongosh", "mongo") else SQL_WRITE
+    if not seen_any or any(c is None for c in code):
+        ask.append(f"`{name}` on a PROD database, and the statements it runs aren't visible")
+    elif any(writes.search(c) for c in code):
+        ask.append(f"`{name}` WRITES to a PROD database")
+
+
+def check_deploys(name, args, ask):
+    """deploy_commands: "vercel --prod", "fly deploy": the program, then words that must all appear (in any order)."""
+    for spec in DEPLOY_COMMANDS:
+        words = spec.split()
+        if words and name == words[0] and all(w in args or any(a.startswith(w + "=") for a in args)
+                                              for w in words[1:]):
+            ask.append(f"`{spec}` is a configured PROD deploy")
+            return
+
+
+def configure(cfg):
+    """Set the module's PROD facts from a merged config (load_config); the tests call it with their own."""
+    global CONFIG, PROD_ACCOUNTS, PROD_PROFILES, PROTECTED_REPOS, PROD_ON_MERGE, TRUSTED_SCRIPTS, KUBE_PROD_CONTEXTS
+    global TF_PROD_WORKSPACES, TF_PROD_DIRS, DB_PROD_HOSTS, DB_PROD_URL_VARS, DEPLOY_COMMANDS, PROD_CREDENTIAL, PROD_TEXT
+    CONFIG = cfg
+    aws, kube, tf, db = (cfg.get(k, {}) for k in ("aws", "kubernetes", "terraform", "databases"))
+    PROD_ACCOUNTS, PROD_PROFILES = aws.get("prod_accounts", []), aws.get("prod_profiles", [])
+    PROTECTED_REPOS = set(cfg.get("protected_repos", []))
+    PROD_ON_MERGE = {tuple(x.split(":", 1)) if ":" in x else (x, "main") for x in cfg.get("prod_on_merge", [])}
+    TRUSTED_SCRIPTS = {**DEFAULT_TRUSTED, **{h: "trusted_scripts" for h in cfg.get("trusted_scripts", [])}}
+    KUBE_PROD_CONTEXTS = kube.get("prod_contexts", [])
+    TF_PROD_WORKSPACES, TF_PROD_DIRS = tf.get("prod_workspaces", []), tf.get("prod_dirs", [])
+    DB_PROD_HOSTS, DB_PROD_URL_VARS = db.get("prod_hosts", []), db.get("prod_url_vars", [])
+    DEPLOY_COMMANDS = cfg.get("deploy_commands", [])
+    # Credential SELECTION of PROD in code (profile_name=…, AWS_PROFILE=…, --profile …, fromIni({profile: …})): the
+    # value holds a PROD account id, or is a PROD profile name. A bare mention of the account id is data, not use.
+    choose = r"(?:profile_name|profile|AWS_PROFILE|AWS_DEFAULT_PROFILE|--profile|--aws-profile)[\"'\]\s]*[:=,]?\s*[\"']?"
+    alts = [r"[^\"'\s,)]*" + re.escape(a) for a in PROD_ACCOUNTS] + [re.escape(n) + r"(?![\w.@-])" for n in PROD_PROFILES]
+    PROD_CREDENTIAL = re.compile(choose + "(?:" + "|".join(alts) + ")") if alts else NEVER
+    names = [re.escape(a) for a in PROD_ACCOUNTS] + word_alternation(PROD_PROFILES + KUBE_PROD_CONTEXTS + DB_PROD_HOSTS
+                                                                     + DB_PROD_URL_VARS + TF_PROD_WORKSPACES)
+    PROD_TEXT = re.compile("|".join(names + [PROD_TEXT_BASE]), re.I)
+
+
 def analyze(cmd, cwd, depth=0, env0=None, from_disk=False, prod_keys=False, trusted=False, positionals=None,
             funcs0=None, bodies0=None):
     deny, ask = [], []
@@ -1062,6 +1299,7 @@ def analyze(cmd, cwd, depth=0, env0=None, from_disk=False, prod_keys=False, trus
             continue
         scoped = {**env, **assigns}
         sel = "prod" if prod_keys else prod_selection(scoped, args)
+        check_deploys(name, args, ask)
         if name == "find":  # -exec / -execdir / -ok / -okdir run the words after them, up to `;` or `+`, as a command
             runs, cur = [], None
             for a in args:
@@ -1083,13 +1321,22 @@ def analyze(cmd, cwd, depth=0, env0=None, from_disk=False, prod_keys=False, trus
             content = written.get(path) or read_small(path) or ""
             if PROD_CREDENTIAL.search(content) and (
                     any(a.lower() in PROD_STAGES for a in args[1:]) or not re.search(r"\b(if|case)\b", content)):
-                env["AWS_PROFILE"] = PROD_ACCOUNT
+                env["AWS_PROFILE"] = PROD_SENTINEL
         elif name == "aws":
-            check_aws(args, PROD_ACCOUNT if prod_keys else scoped.get("AWS_PROFILE") or scoped.get("AWS_DEFAULT_PROFILE"), ask)
+            check_aws(args, PROD_SENTINEL if prod_keys else scoped.get("AWS_PROFILE") or scoped.get("AWS_DEFAULT_PROFILE"), ask)
         elif name in ("sls", "serverless"):
             check_sls(args, scoped, sel == "prod", ask)
         elif name == "gh":
             check_gh(args, cur_dir, ask)
+        elif name in ("kubectl", "oc", "helm"):
+            check_kube(name, args, scoped, sel == "prod", ask)
+            used = kube_use_context(name, args)
+            if used:
+                env[KUBE_USED] = used
+        elif name in ("terraform", "tofu", "terragrunt"):
+            check_terraform(name, args, scoped, sel == "prod", cur_dir, ask)
+        elif name in DB_CLIENTS:
+            check_db(name, args, scoped, cur_dir, body, ask)
         elif name == "git":
             check_git(args, cur_dir, ask)
         elif name in LOCAL_TOOLS or name in BUILTINS:
@@ -1150,9 +1397,17 @@ DEFER_MODES = {"auto", "default", "acceptEdits", "plan"}
 UNSEEN_REASONS = ("BLOCKED, not refused", "runs a command the guard can't see")
 UNCHECKED_REASONS = ("command could not be parsed", "nests shells too deeply",
                      "forwards its arguments through too many levels")
-PROD_TEXT = re.compile(PROD_ACCOUNT + r"|\bgh\s+(?:release|pr\s+merge|workflow\s+run|run\s+rerun|api)\b"
-                       r"|--stage[ =]prod|\b(?:sls|serverless)\s+(?:deploy|remove|rollback|invoke)\b"
-                       r"|\bgit\s+push\b|--no-verify|stacks-map|\.lock\b|\.env\b", re.I)
+PROD_TEXT_BASE = (r"\bgh\s+(?:release|pr\s+merge|workflow\s+run|run\s+rerun|api)\b|--stage[ =]prod"
+                  r"|\b(?:sls|serverless)\s+(?:deploy|remove|rollback|invoke)\b|\bgit\s+push\b|--no-verify|stacks-map"
+                  r"|\.lock\b|\.env\b|\b(?:terraform|tofu|terragrunt)\s+(?:apply|destroy)\b")
+
+
+try:
+    configure(load_config())
+    CONFIG_ERROR = None
+except (OSError, ValueError) as e:  # json.JSONDecodeError is a ValueError
+    configure({})
+    CONFIG_ERROR = str(e)
 
 
 def leave_to_claude_code(reasons, cmd):
@@ -1163,25 +1418,237 @@ def leave_to_claude_code(reasons, cmd):
                                        or (not keep_unchecked and any(u in r for u in UNCHECKED_REASONS)))]
 
 
-def decide(cmd, cwd, mode=None):
-    """(decision, reason) for one command in one permission mode; (None, None) leaves it to Claude Code."""
+def decide_reasons(cmd, cwd, mode=None):
+    """(decision, [reasons]) for one command in one permission mode; (None, []) leaves it to Claude Code."""
+    if CONFIG_ERROR:  # a broken config must not quietly drop its PROD facts
+        return "ask", [f"bash-guard config error, so PROD can't be checked: {CONFIG_ERROR}"]
     deny, ask = analyze(cmd, cwd)
     if mode in DEFER_MODES:
         deny, ask = leave_to_claude_code(deny, cmd), leave_to_claude_code(ask, cmd)
     if deny:
-        return "deny", " | ".join(dict.fromkeys(deny))
+        return "deny", list(dict.fromkeys(deny))
     if ask:
-        return "ask", "PROD / shared-history gate: " + "; ".join(dict.fromkeys(ask))
+        return "ask", list(dict.fromkeys(ask))
+    return None, []
+
+
+def decide(cmd, cwd, mode=None):
+    """(decision, reason) as the hook prints it; (None, None) leaves the command to Claude Code."""
+    decision, reasons = decide_reasons(cmd, cwd, mode)
+    if decision == "deny":
+        return "deny", " | ".join(reasons)
+    if decision == "ask":
+        return "ask", "PROD / shared-history gate: " + "; ".join(reasons)
     return None, None
 
 
-def main():
+DEFAULT_LOG = os.path.join(os.path.expanduser("~"), ".claude", "bash-guard.log")
+
+
+def log_decision(path, cmd, cwd, mode, decision, reason):
+    """One JSON line per ask or block, for BASH_GUARD_LOG / log-only mode. Local only."""
+    entry = {"ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "decision": decision, "reason": reason, "mode": mode,
+             "cwd": cwd, "command": cmd[:2000]}
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    with open(path, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(entry) + "\n")
+
+
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    if argv:
+        sys.exit(cli(argv))
     data = json.load(sys.stdin)
     cmd = (data.get("tool_input") or {}).get("command") or ""
-    decision, reason = decide(cmd, data.get("cwd") or os.getcwd(), data.get("permission_mode"))
-    if decision:
+    cwd, mode = data.get("cwd") or os.getcwd(), data.get("permission_mode")
+    decision, reason = decide(cmd, cwd, mode)
+    # BASH_GUARD_LOG_ONLY=1: try the guard without it ever blocking or asking; what it would have done is logged
+    log_only = os.environ.get("BASH_GUARD_LOG_ONLY") == "1"
+    log = os.environ.get("BASH_GUARD_LOG") or (DEFAULT_LOG if log_only else None)
+    if decision and log:
+        try:
+            log_decision(log, cmd, cwd, mode, decision, reason)
+        except OSError:
+            pass
+    if decision and not log_only:
         print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": decision,
                                                  "permissionDecisionReason": reason}}))
+
+
+# --- Command line: explain one command, replay past sessions, check the setup ------------------------------------------
+HERE = os.path.dirname(os.path.abspath(__file__))
+PROVIDER_PROGRAMS = {"kubernetes": ["kubectl", "helm", "oc "], "terraform": ["terraform", "tofu", "terragrunt"],
+                     "databases": ["psql", "mysql", "mariadb", "mongosh", "mongo"]}
+
+
+def fast_path_words():
+    """The words bash-guard.sh lets through to Python: the ones on its `case` line (read from the script, so the two
+    can't drift apart) and the config's, the way the script derives them."""
+    m = re.search(r'case "\$in" in\n\s*(.+?)\) hit=1 ;;', read_small(os.path.join(HERE, "bash-guard.sh")) or "")
+    words = []
+    for pattern in (m.group(1).split("|") if m else []):
+        w = pattern.strip().strip("*").strip('"')
+        words.append(os.environ.get("BASH_GUARD_PROD_ACCOUNT", "111111111111") if w == "$acct" else w)
+
+    def strings(node):
+        if isinstance(node, dict):
+            return [x for k, v in node.items() if k != "_files" for x in strings(v)]
+        return [x for v in node for x in strings(v)] if isinstance(node, list) else [node]
+    words += strings(CONFIG)
+    words += [w for section, programs in PROVIDER_PROGRAMS.items() if CONFIG.get(section) for w in programs]
+    words += [d.split()[0] for d in CONFIG.get("deploy_commands", []) if d.split()]
+    return [w.lower() for w in words if w]
+
+
+def reaches_python(cmd, cwd):
+    """Whether the hook's fast path would hand this command to Python (it also sees the session's ids and paths)."""
+    raw = (cmd + " " + cwd).lower()
+    return any(w in raw for w in fast_path_words())
+
+
+def redact(cmd, width=160):
+    cmd = re.sub(r"(?i)\b(\w*(?:secret|token|passw(?:or)?d|credential|api_?key|auth)\w*)=\S+", r"\1=<redacted>", cmd)
+    cmd = re.sub(r"[A-Za-z0-9+=_-]{40,}", "<redacted>", cmd)  # long tokens; not across "/", so paths stay readable
+    cmd = cmd.replace("\n", " ⏎ ")
+    return cmd if len(cmd) <= width else cmd[:width - 1] + "…"
+
+
+def explain_lines(cmd, cwd, mode):
+    if not reaches_python(cmd, cwd):
+        return 0, ["decision: none. No trigger word, so the hook never starts the guard; Claude Code decides."]
+    decision, reasons = decide_reasons(cmd, cwd, mode)
+    if not decision:
+        who = "its classifier" if mode == "auto" else "its permission rules"
+        return 0, [f"decision: none. Nothing PROD or shared-history the guard knows of; Claude Code decides ({who})."]
+    head = {"ask": "decision: ASK (you get a prompt)", "deny": "decision: BLOCK (the agent is told why and can retry)"}
+    return (1 if decision == "ask" else 2), [head[decision]] + [f"  - {r}" for r in reasons]
+
+
+def cli(argv):
+    parser = argparse.ArgumentParser(prog="bash_guard.py", description="bash-guard: what it decides, and why.")
+    sub = parser.add_subparsers(dest="command", required=True)
+    ex = sub.add_parser("explain", help="what the guard decides for one command (exit 0 none, 1 ask, 2 block)")
+    ex.add_argument("--cwd", default=os.getcwd())
+    ex.add_argument("--mode", default="auto", help="permission mode (auto, default, acceptEdits, plan, dontAsk, "
+                                                   "bypassPermissions); default auto")
+    ex.add_argument("words", nargs=argparse.REMAINDER, help="the command (quote it, or put it after --)")
+    rp = sub.add_parser("replay", help="what the guard would have done on your past Claude Code sessions")
+    rp.add_argument("--days", type=float, default=14)
+    rp.add_argument("--projects", default=os.path.join(os.path.expanduser("~"), ".claude", "projects"))
+    rp.add_argument("--mode", default="auto")
+    rp.add_argument("--samples", type=int, default=2, help="example commands shown per reason (redacted)")
+    rp.add_argument("--online", action="store_true", help="look up each PR's merge state with gh (slow)")
+    rp.add_argument("--json", action="store_true")
+    sub.add_parser("doctor", help="the config it loaded, and what it detects here")
+    a = parser.parse_args(argv)
+    if a.command == "explain":
+        words = a.words[1:] if a.words[:1] == ["--"] else a.words
+        cmd = " ".join(words) if len(words) > 1 else (words[0] if words else sys.stdin.read())
+        code, lines = explain_lines(cmd, a.cwd, a.mode)
+        print("\n".join([f"command: {redact(cmd, 200)}", f"cwd: {a.cwd}   mode: {a.mode}"] + lines))
+        return code
+    if a.command == "replay":
+        return replay(a)
+    return doctor()
+
+
+def transcript_commands(projects, days):
+    """(command, cwd) of every Bash call in Claude Code transcripts changed in the last `days` days, once each."""
+    cutoff, seen, files = time.time() - days * 86400, set(), 0
+    for path in glob.glob(os.path.join(projects, "**", "*.jsonl"), recursive=True):
+        try:
+            if os.path.getmtime(path) < cutoff:
+                continue
+            fh = open(path, encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        files += 1
+        with fh:
+            for line in fh:
+                if '"Bash"' not in line:
+                    continue
+                try:
+                    entry = json.loads(line)
+                except ValueError:
+                    continue
+                content = (entry.get("message") or {}).get("content")
+                for item in content if isinstance(content, list) else []:
+                    if isinstance(item, dict) and item.get("type") == "tool_use" and item.get("name") == "Bash":
+                        key = ((item.get("input") or {}).get("command") or "", entry.get("cwd") or "")
+                        if key[0] and key not in seen:
+                            seen.add(key)
+                            yield key
+    replay.files = files
+
+
+def replay(a):
+    global OFFLINE
+    OFFLINE = not a.online
+    total, reached, counts, groups = 0, 0, {"ask": 0, "deny": 0}, {}
+    for cmd, cwd in transcript_commands(a.projects, a.days):
+        total += 1
+        if not reaches_python(cmd, cwd or "/"):
+            continue
+        reached += 1
+        decision, reasons = decide_reasons(cmd, cwd or "/", a.mode)
+        if not decision:
+            continue
+        counts[decision] += 1
+        for r in reasons:
+            key = (decision, re.sub(r"`([^`]*)`", lambda m: "`" + " ".join(m.group(1).split()[:3]) + "`", r)[:400])
+            g = groups.setdefault(key, {"count": 0, "samples": []})
+            g["count"] += 1
+            if len(g["samples"]) < a.samples:
+                g["samples"].append(redact(cmd))
+    rows = sorted(groups.items(), key=lambda kv: -kv[1]["count"])
+    files = getattr(replay, "files", 0)
+    if a.json:
+        print(json.dumps({"transcripts": files, "commands": total, "reached_guard": reached, "asked": counts["ask"],
+                          "blocked": counts["deny"], "mode": a.mode, "days": a.days, "online": a.online,
+                          "reasons": [{"decision": d, "reason": r, **g} for (d, r), g in rows]}, indent=2))
+        return 0
+    print(f"Replayed {total:,} distinct Bash commands from {files:,} transcripts (last {a.days:g} days, mode {a.mode}).")
+    print(f"  reached the guard: {reached:,}   would ask: {counts['ask']:,}   would block: {counts['deny']:,}")
+    if not a.online:
+        print("  (offline: merge states weren't looked up, so every `gh pr merge` shows as asking; use --online)")
+    for (decision, reason), g in rows:
+        print(f"{g['count']:6,}  {'ASK  ' if decision == 'ask' else 'BLOCK'}  {reason}")
+        for sample in g["samples"]:
+            print(f"               e.g. {sample}")
+    return 0
+
+
+def doctor():
+    ok = True
+    print("bash-guard doctor")
+    for path in config_paths():
+        print(f"  config {'loaded ' if path in CONFIG.get('_files', []) else 'absent '} {path}")
+    if CONFIG_ERROR:
+        ok = False
+        print(f"  CONFIG ERROR (every command asks until it's fixed): {CONFIG_ERROR}")
+    facts = [("aws.prod_accounts", PROD_ACCOUNTS), ("aws.prod_profiles", PROD_PROFILES),
+             ("kubernetes.prod_contexts", KUBE_PROD_CONTEXTS), ("terraform.prod_workspaces", TF_PROD_WORKSPACES),
+             ("terraform.prod_dirs", TF_PROD_DIRS), ("databases.prod_hosts", DB_PROD_HOSTS),
+             ("databases.prod_url_vars", DB_PROD_URL_VARS), ("protected_repos", sorted(PROTECTED_REPOS)),
+             ("prod_on_merge", sorted(":".join(x) for x in PROD_ON_MERGE)), ("deploy_commands", DEPLOY_COMMANDS),
+             ("trusted_scripts", [f"{len(TRUSTED_SCRIPTS)} pinned"])]
+    for name, values in facts:
+        print(f"  {name:28} {', '.join(values) if values else '-'}")
+    if not (PROD_ACCOUNTS or PROD_PROFILES or KUBE_PROD_CONTEXTS or TF_PROD_WORKSPACES or TF_PROD_DIRS
+            or DB_PROD_HOSTS or DEPLOY_COMMANDS):
+        print("  WARNING: no PROD facts configured; only shared-history rules (pushes, merges, releases) apply")
+    if KUBE_PROD_CONTEXTS:
+        ctx = current_kube_context({})
+        print(f"  kube current context here   {ctx or '-'} ({'PROD' if prod_name(ctx, KUBE_PROD_CONTEXTS) else 'not PROD'})")
+    if TF_PROD_WORKSPACES or TF_PROD_DIRS:
+        ws = (read_small(os.path.join(os.getcwd(), ".terraform", "environment")) or "default").strip()
+        print(f"  terraform workspace here    {os.environ.get('TF_WORKSPACE') or ws}")
+    for tool, why in (("jq", "the fast path and the crash fallback"), ("gh", "merge states (merges ask without it)")):
+        found = shutil.which(tool)
+        ok = ok and (bool(found) or tool != "jq")
+        print(f"  {tool:28} {found or 'MISSING'} ({why})")
+    print(f"  {'hook script':28} {'ok' if os.path.isfile(os.path.join(HERE, 'bash-guard.sh')) else 'MISSING'}")
+    return 0 if ok else 1
 
 
 if __name__ == "__main__":

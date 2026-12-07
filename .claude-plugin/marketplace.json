@@ -1,0 +1,13 @@
+{
+  "name": "bash-guard",
+  "description": "bash-guard: let your agent read production; ask before it changes it",
+  "owner": { "name": "hjun-escape", "url": "https://github.com/hjun-escape" },
+  "plugins": [
+    {
+      "name": "bash-guard",
+      "source": "./",
+      "description": "A PreToolUse hook that parses each Bash command and asks before PROD writes, deploys, releases and shared-history changes",
+      "version": "1.0.0"
+    }
+  ]
+}

@@ -1,0 +1,40 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "bash-guard configuration",
+  "description": "What PROD means for bash-guard. Every key is optional; lists from all config files are combined.",
+  "type": "object",
+  "additionalProperties": false,
+  "$defs": { "names": { "type": "array", "items": { "type": "string", "minLength": 1 }, "uniqueItems": true } },
+  "properties": {
+    "$schema": { "type": "string" },
+    "aws": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "prod_accounts": { "$ref": "#/$defs/names", "description": "12-digit account ids; a profile whose name contains one is PROD" },
+        "prod_profiles": { "$ref": "#/$defs/names", "description": "AWS profile names that are PROD (whole names)" }
+      }
+    },
+    "kubernetes": {
+      "type": "object", "additionalProperties": false,
+      "properties": { "prod_contexts": { "$ref": "#/$defs/names", "description": "kube context names that are PROD" } }
+    },
+    "terraform": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "prod_workspaces": { "$ref": "#/$defs/names", "description": "workspace names that are PROD" },
+        "prod_dirs": { "$ref": "#/$defs/names", "description": "directory fragments (infra/prod) that are PROD" }
+      }
+    },
+    "databases": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "prod_hosts": { "$ref": "#/$defs/names", "description": "PROD database hostnames" },
+        "prod_url_vars": { "$ref": "#/$defs/names", "description": "environment variables holding a PROD database URL" }
+      }
+    },
+    "deploy_commands": { "$ref": "#/$defs/names", "description": "\"vercel --prod\": the program, then words that must all appear" },
+    "protected_repos": { "$ref": "#/$defs/names", "description": "repos whose main deploys to PROD" },
+    "prod_on_merge": { "$ref": "#/$defs/names", "description": "repo:branch pairs whose merges ship to users" },
+    "trusted_scripts": { "$ref": "#/$defs/names", "description": "SHA-256s of scripts you've read" }
+  }
+}
