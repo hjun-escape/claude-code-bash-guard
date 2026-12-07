@@ -36,6 +36,7 @@ on-disk scripts that merely SUPPORT prod flagged `ruff`, `cmp` and `--stage dev`
 makes unnecessary. A hook "ask" prompts even in auto mode and even when an allow rule like Bash(gh *) matches.
 """
 import argparse
+import fnmatch
 import glob
 import hashlib
 import itertools
@@ -53,7 +54,9 @@ import time
 # PROD_GUARD_CONFIG, and the PROD_GUARD_* variables. Lists are unioned, so a project file can add PROD facts but never
 # remove them. A file that doesn't parse, or an unknown key (a typo would silently disable a check), raises, and
 # prod-guard.sh asks on a crash. `prod_guard.py doctor` shows what was loaded.
-CONFIG_KEYS = {"aws": {"prod_accounts", "prod_profiles"}, "kubernetes": {"prod_contexts"},
+CONFIG_KEYS = {"aws": {"prod_accounts", "prod_profiles"}, "kubernetes": {"prod_contexts"}, "gcp": {"prod_projects"},
+               "pulumi": {"prod_stacks"}, "docker": {"prod_images"}, "supabase": {"prod_project_refs"},
+               "mcp": {"prod_servers", "read_tools"},
                "terraform": {"prod_workspaces", "prod_dirs"}, "databases": {"prod_hosts", "prod_url_vars"},
                None: {"protected_repos", "prod_on_merge", "trusted_scripts", "deploy_commands"}}
 ENV_LISTS = {("aws", "prod_accounts"): "PROD_ACCOUNT", (None, "protected_repos"): "PROTECTED_REPO",
@@ -90,6 +93,8 @@ def merge_config(cfg, extra, where="config"):
                 bucket[sub] = list(dict.fromkeys(bucket.get(sub, []) + [str(x) for x in items]))
         elif key in CONFIG_KEYS[None] and isinstance(value, list):
             cfg[key] = list(dict.fromkeys(cfg.get(key, []) + [str(x) for x in value]))
+        elif key == "strict" and isinstance(value, bool):
+            cfg[key] = cfg.get(key, False) or value  # a project can turn strict on, never off
         elif key != "$schema":
             raise ValueError(f"prod-guard {where}: unknown key or wrong type: {key}")
     return cfg
@@ -197,9 +202,10 @@ WRAPPER_STRING_OPTS = {"env": {"-S", "--split-string"}, "flock": {"-c", "--comma
 STRING_RUNNERS = {"watch"}
 RUNNERS = {"npx", "pnpx", "bunx", "uvx"}
 
-SECRET_FILE = re.compile(r"(\.env\.(development|local|secret)$|key\.properties$|\.(pem|p12|keystore|jks)$|/certs/)")
+SECRET_FILE = re.compile(r"((^|/)\.env$|(^|/)\.env\.(?!(example|sample|template|dist|defaults?)$)[\w.-]+$|key\.properties$"
+                         r"|\.(pem|p12|keystore|jks)$|/certs/)", re.I)  # macOS paths ignore case
 LOCK_FILE = re.compile(r"(^|/)(package-lock\.json|pubspec\.lock|poetry\.lock|yarn\.lock|pnpm-lock\.yaml"
-                       r"|Podfile\.lock|uv\.lock|Gemfile\.lock)$")
+                       r"|Podfile\.lock|uv\.lock|Gemfile\.lock)$", re.I)
 FORCE_TRUE = re.compile(r"force\s*:\s*true")
 HEREDOC = re.compile(r"<<-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1")
 ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
@@ -580,6 +586,8 @@ def command_of(words):
     word = words[i]
     if "$" in word or "__SUBST__" in word:  # anywhere in the word: `$X/grep` can word-split into any command
         return UNSEEN, words[i + 1:], assigns
+    if word == ".":  # `. file` is `source file`
+        return ".", words[i + 1:], assigns
     name = word.rsplit("/", 1)[-1]
     if not re.fullmatch(r"[A-Za-z0-9_.][\w.+-]*", name) or not re.search(r"[A-Za-z]", name):
         return None, [], assigns  # `$G`, `-`, `*`, `000`, `--end-time`: debris, not a command
@@ -685,6 +693,8 @@ def check_gh(args, cur_dir, ask):
     if pos[:1] == ["release"] and len(pos) > 1 and pos[1] in ("create", "delete", "edit", "upload",
                                                                 "delete-asset"):
         ask.append(f"`gh release {pos[1]}` — releases trigger a PROD deploy")
+    elif pos[:1] in (["secret"], ["variable"]) and len(pos) > 1 and pos[1] in ("set", "delete", "remove"):
+        ask.append(f"`gh {pos[0]} {pos[1]}` changes the secrets or variables deploys and CI read")
     elif pos[:2] == ["workflow", "run"]:
         wf = pos[2] if len(pos) > 2 else ""
         if not wf or wf.isdigit() or "prod" in wf.lower():
@@ -758,6 +768,8 @@ def check_git(args, cur_dir, ask):
         force = hard or (lease and any(not b or b in SHARED_BRANCHES for b in branches))
         if force:
             ask.append("`git push` with force/delete rewrites or deletes remote history")
+        if STRICT and any(UNREADABLE.search(a) for a in rest):  # strict: a flag or refspec in a variable may force
+            ask.append("`git push` with a flag or branch the guard can't read (strict mode)")
         if "--no-verify" in flags:
             ask.append("`git push --no-verify` skips hooks")
         if repo_name(d) in PROTECTED_REPOS:
@@ -808,8 +820,8 @@ def lock_restores(name, args, targets, cur_dir, copies):
 def check_writes(targets, raw, deny):
     for t in targets:
         if SECRET_FILE.search(t):
-            deny.append(f"BLOCK: {t} looks like a secrets/credential file. Do not write it with Claude (Bash "
-                        "writes are guarded like Edit/Write) — ask the user to change it manually.")
+            deny.append(f"BLOCK: {t} looks like a secrets/credential file. Don't write it with Claude (through "
+                        "Bash, Edit or Write) — ask the user to change it manually.")
         elif LOCK_FILE.search(t):
             deny.append(f"BLOCK: {t} is a lock file — run the package manager instead of writing it directly.")
         elif t.endswith("stacks-map.js") and FORCE_TRUE.search(raw):
@@ -1207,10 +1219,199 @@ def check_deploys(name, args, ask):
             return
 
 
+
+# --- Google Cloud: gcloud / gsutil / bq writes against a PROD project ask. The project is --project / --project_id, else
+# the line's `gcloud config set project`, else $CLOUDSDK_CORE_PROJECT, else the active gcloud configuration's.
+GCP_USED = "GCPPROJECT=used"  # an env key no command can set: a project this line switched to
+GCP_READS = {"list", "describe", "get-iam-policy", "get-value", "read", "tail", "info", "version", "help", "config",
+             "auth", "components", "search-all-resources", "search-all-iam-policies", "get", "show", "ls", "cat", "stat",
+             "du", "hash", "logs", "print-access-token", "print-identity-token", "head", "explain", "wait", "validate"}
+GCP_VALUE_OPTS = {"--project", "--project_id", "--configuration", "--account", "--format", "--filter", "--region",
+                  "--zone", "--limit", "--sort-by", "--impersonate-service-account", "--location", "-p"}
+
+
+def default_gcp_project(scoped=None):
+    cfg_dir = (scoped or {}).get("CLOUDSDK_CONFIG") or os.environ.get("CLOUDSDK_CONFIG") or os.path.join(os.path.expanduser("~"), ".config", "gcloud")
+    active = (read_small(os.path.join(cfg_dir, "active_config")) or "default").strip()
+    m = re.search(r"^\s*project\s*=\s*(\S+)", read_small(os.path.join(cfg_dir, "configurations", f"config_{active}"))
+                  or "", re.M)
+    return m.group(1) if m else None
+
+
+def check_gcp(name, args, scoped, ask):
+    if not GCP_PROD_PROJECTS:
+        return
+    pos, _, values = positionals(args, GCP_VALUE_OPTS)
+    project = (values.get("--project") or values.get("--project_id") or scoped.get(GCP_USED)
+               or scoped.get("CLOUDSDK_CORE_PROJECT") or os.environ.get("CLOUDSDK_CORE_PROJECT") or default_gcp_project(scoped))
+    if not pos or not prod_name(project, GCP_PROD_PROJECTS):
+        return
+    if name == "bq":
+        verb = pos[0]
+        sql = " ".join(pos[1:])
+        write = verb not in ("ls", "show", "head", "help", "version", "query") or (verb == "query" and (
+            not sql or SQL_WRITE.search(sql)))
+    elif name == "gsutil":
+        verb = pos[0]
+        download = verb in ("cp", "rsync") and not pos[-1].startswith("gs://")
+        write = not (verb in GCP_READS or download)
+    else:
+        verb = next((w for w in pos if w in GCP_READS or w in ("create", "delete", "update", "deploy", "set")), pos[-1])
+        write = verb not in GCP_READS or (pos[:2] == ["storage", "cp"] and pos[-1].startswith("gs://"))
+        if pos[:2] in (["storage", "rm"], ["storage", "mv"], ["storage", "rsync"]):
+            write = True
+    if write:
+        ask.append(f"`{name} {' '.join(pos[:3])}` against the PROD project {project}")
+
+
+def gcp_set_project(name, args):
+    pos = positionals(args, GCP_VALUE_OPTS)[0]
+    return pos[3] if name == "gcloud" and pos[:3] == ["config", "set", "project"] and len(pos) > 3 else None
+
+
+# --- Pulumi: state-changing commands on a PROD stack ask; with no --stack the guard can't tell the stack, so they ask.
+PULUMI_WRITES = {"up", "update", "destroy", "refresh", "import", "cancel", "watch"}
+PULUMI_STATE_WRITES = {"delete", "unprotect", "rename", "move", "edit", "upgrade", "repair"}
+
+
+def check_pulumi(args, ask):
+    if not PULUMI_PROD_STACKS:
+        return
+    pos, _, values = positionals(args, {"--stack", "-s", "--cwd", "-C", "--message", "-m", "--target", "-t",
+                                        "--parallel", "-p", "--config", "-c", "--config-file"})
+    verb, sub = (pos + ["", ""])[:2]
+    if not (verb in PULUMI_WRITES or (verb == "state" and sub in PULUMI_STATE_WRITES)
+            or (verb == "stack" and sub in ("rm", "remove"))):
+        return
+    stack = values.get("--stack") or values.get("-s")
+    if stack is None:
+        ask.append(f"`pulumi {verb}` with no --stack: the guard can't tell whether it's a PROD stack")
+    elif prod_name(stack, PULUMI_PROD_STACKS) or stack.rsplit("/", 1)[-1] in PULUMI_PROD_STACKS:
+        ask.append(f"`pulumi {verb}` on the PROD stack {stack}")
+
+
+# --- docker push of a PROD image (glob patterns), including `buildx build --push -t …`.
+def check_docker(args, ask):
+    if not DOCKER_PROD_IMAGES:
+        return
+    images, i, pos = [], 0, []
+    while i < len(args):
+        a = args[i]
+        if a in ("-t", "--tag") and i + 1 < len(args):
+            images.append(args[i + 1])
+            i += 2
+            continue
+        if a.startswith("--tag="):
+            images.append(a.split("=", 1)[1])
+        elif not a.startswith("-"):
+            pos.append(a)
+        i += 1
+    pushing = "--push" in args or any("push=true" in a for a in args)
+    if pos[:1] == ["push"] or pos[:2] == ["image", "push"]:
+        images = [w for w in pos[1:] if w != "push"][:1]
+    elif not (pos[:1] == ["build"] or pos[:2] == ["buildx", "build"]) or not pushing:
+        return
+    for image in images:
+        if UNREADABLE.search(image) or any(fnmatch.fnmatchcase(image, pat) for pat in DOCKER_PROD_IMAGES):
+            ask.append(f"`docker push` of the PROD image {image}")
+            return
+
+
+# --- Publishing a package to a public registry can't be taken back: it always asks (a --dry-run passes).
+PUBLISH = {"npm": ("publish", "unpublish", "deprecate"), "pnpm": ("publish",), "yarn": ("publish",),
+           "cargo": ("publish", "yank"), "twine": ("upload",), "gem": ("push", "yank"), "poetry": ("publish",),
+           "uv": ("publish",), "flit": ("publish",), "hatch": ("publish",), "lerna": ("publish",),
+           "changeset": ("publish",)}
+
+
+def check_publish(name, args, ask):
+    pos = [a for a in args if not a.startswith("-")]
+    if name == "yarn" and pos[:2] == ["npm", "publish"]:
+        pos = pos[1:]
+    if name in PUBLISH and pos[:1] and pos[0] in PUBLISH[name] and "--dry-run" not in args:
+        ask.append(f"`{name} {pos[0]}` publishes to a public registry")
+
+
+# --- Supabase: remote changes on a PROD project (--project-ref, else the linked supabase/.temp/project-ref).
+SUPABASE_WRITES = {("db", "push"), ("db", "reset"), ("functions", "deploy"), ("functions", "delete"),
+                   ("secrets", "set"), ("secrets", "unset"), ("migration", "repair"), ("storage", "rm"),
+                   ("storage", "mv"), ("projects", "delete"), ("branches", "delete")}
+
+
+def check_supabase(args, cur_dir, ask):
+    if not SUPABASE_PROD_REFS:
+        return
+    pos, flags, values = positionals(args, {"--project-ref", "--workdir", "--db-url", "-p", "--password", "-o"})
+    if tuple(pos[:2]) not in SUPABASE_WRITES or "--local" in flags or (pos[:2] == ["db", "reset"] and "--linked" not in flags):
+        return
+    ref, d = values.get("--project-ref"), resolve(cur_dir, values.get("--workdir") or ".")
+    for _ in range(4):
+        if ref is not None:
+            break
+        ref = (read_small(os.path.join(d, "supabase", ".temp", "project-ref")) or "").strip() or None
+        d = os.path.dirname(d)
+    if ref is not None and prod_name(ref, SUPABASE_PROD_REFS):
+        ask.append(f"`supabase {' '.join(pos[:2])}` on the PROD project {ref}")
+
+
+# --- Edit/Write tools and MCP servers: the same file rules as Bash writes, and PROD MCP servers' write tools.
+EDIT_TOOLS = {"Write": "file_path", "Edit": "file_path", "MultiEdit": "file_path", "NotebookEdit": "notebook_path"}
+MCP_WRITE_WORDS = {"create", "delete", "update", "insert", "upsert", "drop", "remove", "put", "write", "set", "execute",
+                   "exec", "run", "apply", "deploy", "truncate", "alter", "grant", "revoke", "purge", "kill",
+                   "terminate", "restore", "reset", "patch", "modify", "send", "invoke", "publish", "rotate"}
+MCP_READ_VERBS = {"get", "list", "describe", "read", "search", "fetch", "query", "select", "show", "view", "find",
+                  "count", "explain", "inspect", "lookup", "tail", "logs", "head", "check", "status", "info", "whoami",
+                  "version", "ping", "scan", "browse", "preview", "diff", "validate"}
+
+
+def tool_strings(node):
+    if isinstance(node, dict):
+        return [x for v in node.values() for x in tool_strings(v)]
+    if isinstance(node, list):
+        return [x for v in node for x in tool_strings(v)]
+    return [node] if isinstance(node, str) else []
+
+
+def check_mcp(tool, tool_input, ask):
+    """mcp__<server>__<tool>: on a PROD server, a tool whose name starts with a read verb passes unless it carries SQL
+    that writes; any other tool asks."""
+    parts = tool.split("__", 2)
+    server, name = (parts[1], parts[2]) if len(parts) == 3 else ("", "")
+    if not prod_name(server, MCP_PROD_SERVERS):
+        return
+    words = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", name).lower().replace("-", "_").split("_")
+    if name in MCP_READ_TOOLS or (words[0] in MCP_READ_VERBS and not MCP_WRITE_WORDS.intersection(words)):
+        sqlish = re.search(r"sql|query|execute|statement", name, re.I)
+        texts = tool_strings(tool_input) if sqlish else [str(v) for k, v in tool_input.items()
+                                                          if k in ("sql", "statement", "statements")]
+        if any(SQL_WRITE.search(t) for t in texts):
+            ask.append(f"`{name}` on the PROD MCP server {server} runs a write")
+        return
+    ask.append(f"`{name}` on the PROD MCP server {server} isn't a read")
+
+
+def decide_tool(tool, tool_input, cwd, mode=None):
+    """(decision, [reasons]) for a non-Bash tool call: Edit/Write/MultiEdit/NotebookEdit and mcp__* tools."""
+    if CONFIG_ERROR:
+        return "ask", [f"prod-guard config error, so PROD can't be checked: {CONFIG_ERROR}"]
+    deny, ask = [], []
+    if tool in EDIT_TOOLS:
+        path = str(tool_input.get(EDIT_TOOLS[tool]) or "")
+        text = "\n".join(tool_strings({k: v for k, v in tool_input.items() if k != EDIT_TOOLS[tool]}))
+        check_writes([path], text, deny)
+    elif tool.startswith("mcp__"):
+        check_mcp(tool, tool_input, ask)
+    if deny:
+        return "deny", list(dict.fromkeys(deny))
+    return ("ask", list(dict.fromkeys(ask))) if ask else (None, [])
+
+
 def configure(cfg):
     """Set the module's PROD facts from a merged config (load_config); the tests call it with their own."""
     global CONFIG, PROD_ACCOUNTS, PROD_PROFILES, PROTECTED_REPOS, PROD_ON_MERGE, TRUSTED_SCRIPTS, KUBE_PROD_CONTEXTS
     global TF_PROD_WORKSPACES, TF_PROD_DIRS, DB_PROD_HOSTS, DB_PROD_URL_VARS, DEPLOY_COMMANDS, PROD_CREDENTIAL, PROD_TEXT
+    global GCP_PROD_PROJECTS, PULUMI_PROD_STACKS, DOCKER_PROD_IMAGES, SUPABASE_PROD_REFS, MCP_PROD_SERVERS
+    global MCP_READ_TOOLS, STRICT
     CONFIG = cfg
     aws, kube, tf, db = (cfg.get(k, {}) for k in ("aws", "kubernetes", "terraform", "databases"))
     PROD_ACCOUNTS, PROD_PROFILES = aws.get("prod_accounts", []), aws.get("prod_profiles", [])
@@ -1221,13 +1422,21 @@ def configure(cfg):
     TF_PROD_WORKSPACES, TF_PROD_DIRS = tf.get("prod_workspaces", []), tf.get("prod_dirs", [])
     DB_PROD_HOSTS, DB_PROD_URL_VARS = db.get("prod_hosts", []), db.get("prod_url_vars", [])
     DEPLOY_COMMANDS = cfg.get("deploy_commands", [])
+    GCP_PROD_PROJECTS = cfg.get("gcp", {}).get("prod_projects", [])
+    PULUMI_PROD_STACKS = cfg.get("pulumi", {}).get("prod_stacks", [])
+    DOCKER_PROD_IMAGES = cfg.get("docker", {}).get("prod_images", [])
+    SUPABASE_PROD_REFS = cfg.get("supabase", {}).get("prod_project_refs", [])
+    MCP_PROD_SERVERS = cfg.get("mcp", {}).get("prod_servers", [])
+    MCP_READ_TOOLS = set(cfg.get("mcp", {}).get("read_tools", []))
+    STRICT = bool(cfg.get("strict")) or setting("STRICT") == "1"
     # Credential SELECTION of PROD in code (profile_name=…, AWS_PROFILE=…, --profile …, fromIni({profile: …})): the
     # value holds a PROD account id, or is a PROD profile name. A bare mention of the account id is data, not use.
     choose = r"(?:profile_name|profile|AWS_PROFILE|AWS_DEFAULT_PROFILE|--profile|--aws-profile)[\"'\]\s]*[:=,]?\s*[\"']?"
     alts = [r"[^\"'\s,)]*" + re.escape(a) for a in PROD_ACCOUNTS] + [re.escape(n) + r"(?![\w.@-])" for n in PROD_PROFILES]
     PROD_CREDENTIAL = re.compile(choose + "(?:" + "|".join(alts) + ")") if alts else NEVER
-    names = [re.escape(a) for a in PROD_ACCOUNTS] + word_alternation(PROD_PROFILES + KUBE_PROD_CONTEXTS + DB_PROD_HOSTS
-                                                                     + DB_PROD_URL_VARS + TF_PROD_WORKSPACES)
+    names = [re.escape(a) for a in PROD_ACCOUNTS] + word_alternation(
+        PROD_PROFILES + KUBE_PROD_CONTEXTS + DB_PROD_HOSTS + DB_PROD_URL_VARS + TF_PROD_WORKSPACES + GCP_PROD_PROJECTS
+        + PULUMI_PROD_STACKS + SUPABASE_PROD_REFS)
     PROD_TEXT = re.compile("|".join(names + [PROD_TEXT_BASE]), re.I)
 
 
@@ -1307,6 +1516,7 @@ def analyze(cmd, cwd, depth=0, env0=None, from_disk=False, prod_keys=False, trus
         scoped = {**env, **assigns}
         sel = "prod" if prod_keys else prod_selection(scoped, args)
         check_deploys(name, args, ask)
+        check_publish(name, args, ask)
         if name == "find":  # -exec / -execdir / -ok / -okdir run the words after them, up to `;` or `+`, as a command
             runs, cur = [], None
             for a in args:
@@ -1329,6 +1539,8 @@ def analyze(cmd, cwd, depth=0, env0=None, from_disk=False, prod_keys=False, trus
             if PROD_CREDENTIAL.search(content) and (
                     any(a.lower() in PROD_STAGES for a in args[1:]) or not re.search(r"\b(if|case)\b", content)):
                 env["AWS_PROFILE"] = PROD_SENTINEL
+            elif STRICT and UNREADABLE.search(args[0] if args else ""):  # strict: an env file it can't read may be PROD
+                env["AWS_PROFILE"] = "$(unreadable env file)"
         elif name == "aws":
             check_aws(args, PROD_SENTINEL if prod_keys else scoped.get("AWS_PROFILE") or scoped.get("AWS_DEFAULT_PROFILE"), ask)
         elif name in ("sls", "serverless"):
@@ -1340,6 +1552,17 @@ def analyze(cmd, cwd, depth=0, env0=None, from_disk=False, prod_keys=False, trus
             used = kube_use_context(name, args)
             if used:
                 env[KUBE_USED] = used
+        elif name in ("gcloud", "gsutil", "bq"):
+            check_gcp(name, args, scoped, ask)
+            used = gcp_set_project(name, args)
+            if used:
+                env[GCP_USED] = used
+        elif name == "pulumi":
+            check_pulumi(args, ask)
+        elif name in ("docker", "podman"):
+            check_docker(args, ask)
+        elif name == "supabase":
+            check_supabase(args, cur_dir, ask)
         elif name in ("terraform", "tofu", "terragrunt"):
             check_terraform(name, args, scoped, sel == "prod", cur_dir, ask)
         elif name in DB_CLIENTS:
@@ -1466,9 +1689,17 @@ def main(argv=None):
     if argv:
         sys.exit(cli(argv))
     data = json.load(sys.stdin)
-    cmd = (data.get("tool_input") or {}).get("command") or ""
+    tool, tool_input = data.get("tool_name") or "Bash", data.get("tool_input") or {}
     cwd, mode = data.get("cwd") or os.getcwd(), data.get("permission_mode")
-    decision, reason = decide(cmd, cwd, mode)
+    if tool == "Bash":
+        cmd = tool_input.get("command") or ""
+        decision, reason = decide(cmd, cwd, mode)
+    else:  # Edit/Write/MultiEdit/NotebookEdit and mcp__* tools (the plugin's other matchers)
+        cmd = f"{tool} {json.dumps(tool_input)[:1000]}"
+        decision, reasons = decide_tool(tool, tool_input, cwd, mode)
+        reason = (" | " if decision == "deny" else "; ").join(reasons) if decision else None
+        if decision == "ask":
+            reason = "PROD / shared-history gate: " + reason
     # PROD_GUARD_LOG_ONLY=1: try the guard without it ever blocking or asking; what it would have done is logged
     log_only = setting("LOG_ONLY") == "1"
     log = setting("LOG") or (DEFAULT_LOG if log_only else None)
@@ -1485,7 +1716,8 @@ def main(argv=None):
 # --- Command line: explain one command, replay past sessions, check the setup ------------------------------------------
 HERE = os.path.dirname(os.path.abspath(__file__))
 PROVIDER_PROGRAMS = {"kubernetes": ["kubectl", "helm", "oc "], "terraform": ["terraform", "tofu", "terragrunt"],
-                     "databases": ["psql", "mysql", "mariadb", "mongosh", "mongo"]}
+                     "databases": ["psql", "mysql", "mariadb", "mongosh", "mongo"], "gcp": ["gcloud", "gsutil", "bq "],
+                     "pulumi": ["pulumi"], "docker": ["docker", "podman"], "supabase": ["supabase"]}
 
 
 def fast_path_words():
@@ -1526,7 +1758,7 @@ def explain_lines(cmd, cwd, mode):
     decision, reasons = decide_reasons(cmd, cwd, mode)
     if not decision:
         who = "its classifier" if mode == "auto" else "its permission rules"
-        return 0, [f"decision: none. Nothing PROD or shared-history the guard knows of; Claude Code decides ({who})."]
+        return 0, [f"decision: none. Nothing PROD or shared-history here; Claude Code decides ({who})."]
     head = {"ask": "decision: ASK (you get a prompt)", "deny": "decision: BLOCK (the agent is told why and can retry)"}
     return (1 if decision == "ask" else 2), [head[decision]] + [f"  - {r}" for r in reasons]
 
@@ -1547,6 +1779,11 @@ def cli(argv):
     rp.add_argument("--online", action="store_true", help="look up each PR's merge state with gh (slow)")
     rp.add_argument("--json", action="store_true")
     sub.add_parser("doctor", help="the config it loaded, and what it detects here")
+    it = sub.add_parser("init", help="draft prod-guard.json from your AWS profiles, kube contexts, gcloud and the project")
+    it.add_argument("--dir", default=os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd(), help="the project folder")
+    it.add_argument("--user", action="store_true", help="write ~/.claude/prod-guard.json instead of the project's")
+    it.add_argument("--write", action="store_true", help="write the file (it's merged with one that's already there)")
+    it.add_argument("--json", action="store_true")
     a = parser.parse_args(argv)
     if a.command == "explain":
         words = a.words[1:] if a.words[:1] == ["--"] else a.words
@@ -1556,7 +1793,108 @@ def cli(argv):
         return code
     if a.command == "replay":
         return replay(a)
+    if a.command == "init":
+        return init(a)
     return doctor()
+
+
+# --- init: draft prod-guard.json from what this machine and project already name as PROD ------------------------------
+PRODISH = re.compile(r"(?i)(?:^|[^a-z])(prod|production|prd|live)(?:[^a-z]|$)")
+SKIP_DIRS = {".git", "node_modules", ".terraform", ".venv", "venv", "__pycache__", "dist", "build", ".next"}
+
+
+def project_files(root, depth=4):
+    for base, dirs, files in os.walk(root):
+        rel = os.path.relpath(base, root)
+        dirs[:] = [d for d in dirs if d not in SKIP_DIRS and (rel == "." or rel.count(os.sep) < depth - 1)]
+        yield base, rel, files
+
+
+def kube_contexts(path):
+    text = read_small(path) or ""
+    block = re.search(r"^contexts:\s*\n((?:[ \t-].*\n?)*)", text, re.M)
+    return re.findall(r"^\s*(?:-\s*)?name:\s*[\"']?([^\"'\n]+?)[\"']?\s*$", block.group(1), re.M) if block else []
+
+
+def init_proposal(root):
+    """(config, notes): PROD guesses from names (prod, production, prd, live) and from deploy files, with where each
+    came from. Only names are read, never secret values."""
+    cfg, notes = {}, []
+
+    def add(section, key, value, source):
+        target = cfg.setdefault(section, {}) if section else cfg
+        if value not in target.setdefault(key, []):
+            target[key].append(value)
+            notes.append(f"{(section + '.' if section else '') + key}: {value}  ({source})")
+    aws_path = os.environ.get("AWS_CONFIG_FILE") or os.path.join(os.path.expanduser("~"), ".aws", "config")
+    for m in re.finditer(r"^\[(?:profile\s+)?([^\]]+)\]\s*$((?:\n(?!\[).*)*)", read_small(aws_path) or "", re.M):
+        name, body = m.group(1).strip(), m.group(2)
+        if PRODISH.search(name):
+            add("aws", "prod_profiles", name, aws_path)
+            acct = re.search(r"^\s*sso_account_id\s*=\s*(\d{12})", body, re.M) or re.search(r"arn:aws:iam::(\d{12}):", body)
+            if acct:
+                add("aws", "prod_accounts", acct.group(1), f"{aws_path} [{name}]")
+    kube_path = (os.environ.get("KUBECONFIG") or os.path.join(os.path.expanduser("~"), ".kube", "config")).split(os.pathsep)[0]
+    for ctx in kube_contexts(kube_path):
+        if PRODISH.search(ctx):
+            add("kubernetes", "prod_contexts", ctx, kube_path)
+    gcloud = os.environ.get("CLOUDSDK_CONFIG") or os.path.join(os.path.expanduser("~"), ".config", "gcloud")
+    for path in sorted(glob.glob(os.path.join(gcloud, "configurations", "config_*"))):
+        m = re.search(r"^\s*project\s*=\s*(\S+)", read_small(path) or "", re.M)
+        if m and PRODISH.search(m.group(1)):
+            add("gcp", "prod_projects", m.group(1), path)
+    for var in sorted(os.environ):
+        if PRODISH.search(var) and re.search(r"DATABASE_URL|DB_URL|_DSN$|POSTGRES_URL|MYSQL_URL|MONGO(DB)?_URI", var):
+            add("databases", "prod_url_vars", var, "environment variable name")
+    deploys = {"vercel.json": "vercel --prod", "fly.toml": "fly deploy", "firebase.json": "firebase deploy",
+               "netlify.toml": "netlify deploy --prod"}
+    for base, rel, files in project_files(root):
+        where = "." if rel == "." else rel
+        if any(f.endswith(".tf") for f in files) and PRODISH.search(rel.replace(os.sep, "/")):
+            add("terraform", "prod_dirs", rel.replace(os.sep, "/"), f"{where}: Terraform files in a PROD-named folder")
+        ws = (read_small(os.path.join(base, ".terraform", "environment")) or "").strip()
+        if ws and PRODISH.search(ws):
+            add("terraform", "prod_workspaces", ws, f"{where}/.terraform/environment")
+        for f in files:
+            m = re.fullmatch(r"Pulumi\.(.+)\.ya?ml", f)
+            if m and PRODISH.search(m.group(1)):
+                add("pulumi", "prod_stacks", m.group(1), f"{where}/{f}")
+            if f in deploys:
+                add(None, "deploy_commands", deploys[f], f"{where}/{f}")
+        ref = (read_small(os.path.join(base, "supabase", ".temp", "project-ref")) or "").strip()
+        if ref:
+            notes.append(f"supabase: linked project {ref} ({where}); add it to supabase.prod_project_refs if it's PROD")
+    for path in glob.glob(os.path.join(root, ".github", "workflows", "*.y*ml")):
+        text = read_small(path) or ""
+        if re.search(r"branches:\s*\[?\s*[\"']?main", text) and re.search(r"(?i)deploy|production|--prod", text):
+            repo = repo_name(root)
+            if repo:
+                add(None, "protected_repos", repo, f"{os.path.relpath(path, root)} deploys on a push to main")
+    return cfg, notes
+
+
+def init(a):
+    root = os.path.abspath(a.dir)
+    proposal, notes = init_proposal(root)
+    target = (os.path.join(os.path.expanduser("~"), ".claude", "prod-guard.json") if a.user
+              else os.path.join(root, ".claude", "prod-guard.json"))
+    existing = {}
+    if os.path.isfile(target):
+        with open(target, encoding="utf-8") as fh:
+            existing = json.load(fh)
+    merged = merge_config(json.loads(json.dumps(existing)), proposal, target)
+    if a.json:
+        print(json.dumps({"target": target, "proposal": proposal, "notes": notes, "merged": merged}, indent=2))
+    else:
+        print(f"prod-guard init: guesses from names that say prod, production, prd or live, and from deploy files.")
+        print("Review them: a wrong guess only adds prompts, a missing one lets a PROD change through without one.\n")
+        print("\n".join(f"  {n}" for n in notes) if notes else "  (nothing found: write the file by hand, see the README)")
+        print(f"\n{'Would write' if not a.write else 'Writing'} {target}:\n{json.dumps(merged, indent=2)}")
+    if a.write:
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        with open(target, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(merged, indent=2) + "\n")
+    return 0
 
 
 def transcript_commands(projects, days):

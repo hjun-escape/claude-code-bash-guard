@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="876" height="333" viewBox="0 0 876 333" role="img" aria-label="prod-guard explain: a kubectl delete against the prod context asks, a kubectl logs read passes, npm publish asks, a read-only psql query on the prod host passes">
+<rect width="100%" height="100%" rx="10" fill="#1a1b26"/>
+<circle cx="22" cy="18" r="6" fill="#f7768e"/><circle cx="42" cy="18" r="6" fill="#e0af68"/><circle cx="62" cy="18" r="6" fill="#9ece6a"/>
+<g font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14">
+<text x="24" y="54" fill="#7aa2f7">$ prod_guard.py explain -- kubectl delete pod web-1 --context prod-eks</text>
+<text x="24" y="75" fill="#e0af68" font-weight="bold">decision: ASK (you get a prompt)</text>
+<text x="24" y="96" fill="#c0caf5">&#160;&#160;- `kubectl delete` against the PROD context prod-eks</text>
+<text x="24" y="138" fill="#7aa2f7">$ prod_guard.py explain -- kubectl logs web-1 --context prod-eks --tail 50</text>
+<text x="24" y="159" fill="#9ece6a" font-weight="bold">decision: none. Nothing PROD or shared-history here; Claude Code decides (its classifier).</text>
+<text x="24" y="201" fill="#7aa2f7">$ prod_guard.py explain -- npm publish</text>
+<text x="24" y="222" fill="#e0af68" font-weight="bold">decision: ASK (you get a prompt)</text>
+<text x="24" y="243" fill="#c0caf5">&#160;&#160;- `npm publish` publishes to a public registry</text>
+<text x="24" y="285" fill="#7aa2f7">$ prod_guard.py explain -- psql -h db.prod.acme.internal -c &quot;select count(*) from orders&quot;</text>
+<text x="24" y="306" fill="#9ece6a" font-weight="bold">decision: none. Nothing PROD or shared-history here; Claude Code decides (its classifier).</text>
+</g>
+</svg>

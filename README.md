@@ -4,16 +4,9 @@
 
 **Let your agent read production. Ask before it changes it.**
 
-A `PreToolUse` hook for [Claude Code](https://code.claude.com/docs) that parses every Bash command an agent runs and asks you before it changes production or rewrites shared history: AWS writes, `kubectl delete`, `terraform apply`, `DELETE FROM`, deploys, releases, force pushes. Reads pass, so the agent can still investigate prod freely.
+A [Claude Code](https://code.claude.com/docs) plugin that parses every Bash command an agent runs, and checks its Edit/Write and MCP tool calls, and asks you before it changes production or rewrites shared history: AWS, GCP and database writes, `kubectl delete`, `terraform apply`, `pulumi up`, deploys, releases, package publishes, force pushes. Reads pass, so the agent can still investigate prod freely.
 
-```
-$ python3 prod_guard.py explain -- kubectl delete pod web-1 --context prod-eks
-decision: ASK (you get a prompt)
-  - `kubectl delete` against the PROD context prod-eks
-
-$ python3 prod_guard.py explain -- kubectl logs web-1 --context prod-eks
-decision: none. Nothing PROD or shared-history the guard knows of; Claude Code decides (its classifier).
-```
+![prod-guard explain: a kubectl delete against the prod context asks, a kubectl logs read passes, npm publish asks, and a read-only psql query on the prod host passes](docs/demo.svg)
 
 I built it for the AWS backend I run as a solo engineer, where Claude Code agents do most of the hands-on work.
 
@@ -38,7 +31,7 @@ It's meant to sit next to auto mode, not replace it: the guard decides the facts
 
    On older versions: `/plugin marketplace add hjun-escape/prod-guard`, then `/plugin install prod-guard@prod-guard`.
 
-2. Tell it what prod is, in `.claude/prod-guard.json` (per project) or `~/.claude/prod-guard.json` (everywhere). Every section is optional; [prod-guard.example.json](prod-guard.example.json) has them all:
+2. Tell it what prod is. `/prod-guard:init` drafts `.claude/prod-guard.json` from your AWS profiles, kube contexts, gcloud configurations and project files (anything named prod, production, prd or live) and asks before writing it. Or write it yourself, per project or in `~/.claude/prod-guard.json`; every section is optional and [prod-guard.example.json](prod-guard.example.json) has them all:
 
    ```json
    {
@@ -65,7 +58,8 @@ Want to watch it for a while first? Set `PROD_GUARD_LOG_ONLY=1`: it never asks o
 | Decision | When |
 |---|---|
 | **ask** | **AWS:** a non-read call (`delete-item`, `put-parameter`, `lambda invoke`, an `s3 cp` upload…) or code that writes, under a PROD account or profile. **Kubernetes:** anything but reads (`get`, `describe`, `logs`, `rollout status`…) against a PROD context, or under PROD AWS credentials (EKS). **Terraform/OpenTofu:** `apply`, `destroy`, `import`, `state rm`… in a PROD workspace or directory. **Databases:** `psql`/`mysql`/`mongosh` on a PROD host unless the statements are visible and only read. **Deploys:** your `deploy_commands`, prod `sls deploy`, prod deploy scripts. **Shared history:** `gh release create`, prod workflow runs, a `gh pr merge` whose checks aren't all green or whose base ships to users, pushes to a protected repo's `main`, force or delete pushes (a `--force-with-lease` to a feature branch passes), `--no-verify` |
-| **block** | A Bash write to a secrets or credential file (`.env.local`, `.pem`, `.jks`, `key.properties`, `certs/`) or a lock file, so Edit/Write protection can't be routed around with `sed -i`, `>` or `tee` |
+| **ask** (more) | **Google Cloud:** `gcloud`/`gsutil`/`bq` writes in a PROD project. **Pulumi:** `up`, `destroy`, `refresh`, `state delete`… on a PROD stack (or with no `--stack`). **Docker:** pushing a PROD image. **Supabase:** `db push`, `functions deploy`, `secrets set`… on a PROD project. **Publishing:** `npm`/`pnpm`/`yarn`/`cargo`/`poetry`/`uv` publish, `twine upload`, `gem push` (a `--dry-run` passes). **Repo secrets:** `gh secret set`, `gh variable set`. **MCP:** a PROD server's tools that aren't reads, and read tools that carry writing SQL |
+| **block** | A write to a secrets or credential file (`.env`, `.env.local`, `.pem`, `.jks`, `key.properties`, `certs/`; not `.env.example`) or a lock file, through Bash, Edit, Write, MultiEdit or NotebookEdit |
 | **left to Claude Code** | A command it can't read (a program named by a variable or `$(…)`, a line it can't parse), when the permission mode has its own check |
 | **allow** | Everything else, including every read of prod |
 
@@ -83,6 +77,7 @@ With permissions bypassed, in `dontAsk`, or with no mode, nothing else checks, s
 |---|---|---|
 | `/prod-guard:explain <command>` | `python3 prod_guard.py explain [--mode M] -- <command>` | What the guard decides for one command, and why. Exit status 0 none, 1 ask, 2 block |
 | `/prod-guard:replay [--days N]` | `python3 prod_guard.py replay [--days N] [--mode M] [--json] [--online]` | Runs every Bash command from your Claude Code transcripts (`~/.claude/projects`) through the guard and counts what it would have asked or blocked, by reason, with redacted examples. Local only. `--online` looks up each PR's merge state |
+| `/prod-guard:init [--user]` | `python3 prod_guard.py init [--dir D] [--user] [--write]` | Drafts `prod-guard.json` from PROD-named AWS profiles (and their account ids), kube contexts, gcloud configurations, database URL variable names, Terraform folders and workspaces, Pulumi stacks and deploy files. Shows it first; `--write` merges it into the file that's there |
 | `/prod-guard:doctor` | `python3 prod_guard.py doctor` | The config files it loaded, the PROD facts, the current kube context and terraform workspace, and missing tools |
 
 ## Configuration
@@ -99,24 +94,27 @@ With permissions bypassed, in `dontAsk`, or with no mode, nothing else checks, s
 | `deploy_commands` | `"vercel --prod"`: the program, then words that must all appear |
 | `protected_repos` | Repos whose `main` deploys to PROD: pushes and merges into it always ask |
 | `prod_on_merge` | Other `repo:branch` pairs whose merges ship to users (a site published from `main`) |
+| `gcp.prod_projects` | Project ids (`--project`, else the line's `gcloud config set project`, else `$CLOUDSDK_CORE_PROJECT`, else the active gcloud configuration) |
+| `pulumi.prod_stacks` | Stack names (`prod` also matches `org/project/prod`) |
+| `docker.prod_images` | Image patterns (`ghcr.io/acme/*`, `*.dkr.ecr.*.amazonaws.com/*`) |
+| `supabase.prod_project_refs` | Project refs (`--project-ref`, else the linked `supabase/.temp/project-ref`) |
+| `mcp.prod_servers`, `mcp.read_tools` | MCP server names whose tools act on PROD, and extra tool names to treat as reads |
 | `trusted_scripts` | SHA-256s of scripts you've read whose variable-named commands may pass |
+| `strict` | `true`: also ask on two known gaps, a push whose flag or branch is in a variable and an env file sourced from a path the guard can't read. For permissions-bypassed setups; a project can turn it on, not off |
 
-The older environment variables still work and add to the file: `PROD_GUARD_PROD_ACCOUNT`, `PROD_GUARD_PROTECTED_REPO`, `PROD_GUARD_PROD_ON_MERGE`, `PROD_GUARD_TRUSTED_SCRIPTS` (comma-separated). `PROD_GUARD_LOG=path` logs every ask and block; `PROD_GUARD_LOG_ONLY=1` logs without enforcing.
+Environment variables add to the file: `PROD_GUARD_PROD_ACCOUNT`, `PROD_GUARD_PROTECTED_REPO`, `PROD_GUARD_PROD_ON_MERGE`, `PROD_GUARD_TRUSTED_SCRIPTS` (comma-separated), `PROD_GUARD_STRICT=1`. `PROD_GUARD_LOG=path` logs every ask and block; `PROD_GUARD_LOG_ONLY=1` logs without enforcing. The pre-1.0 `BASH_GUARD_*` names still work.
 
 ## Manual install
 
-Copy `prod-guard.sh` and `prod_guard.py` into your project's `.claude/hooks/` and register the hook in `.claude/settings.json`:
+Copy `prod-guard.sh` and `prod_guard.py` into your project's `.claude/hooks/` and register the hook in `.claude/settings.json`, once per matcher (Bash; the file tools; MCP tools):
 
 ```json
 {
   "hooks": {
     "PreToolUse": [
-      {
-        "matcher": "Bash",
-        "hooks": [
-          { "type": "command", "command": "bash \"$CLAUDE_PROJECT_DIR\"/.claude/hooks/prod-guard.sh", "timeout": 30 }
-        ]
-      }
+      { "matcher": "Bash", "hooks": [{ "type": "command", "command": "bash \"$CLAUDE_PROJECT_DIR\"/.claude/hooks/prod-guard.sh", "timeout": 30 }] },
+      { "matcher": "Edit|Write|MultiEdit|NotebookEdit", "hooks": [{ "type": "command", "command": "bash \"$CLAUDE_PROJECT_DIR\"/.claude/hooks/prod-guard.sh", "timeout": 30 }] },
+      { "matcher": "mcp__.*", "hooks": [{ "type": "command", "command": "bash \"$CLAUDE_PROJECT_DIR\"/.claude/hooks/prod-guard.sh", "timeout": 30 }] }
     ]
   }
 }
@@ -127,8 +125,8 @@ Requires Python 3.10+, `jq` and, for merge states, the GitHub CLI. `prod-guard.s
 ## Tested like production code
 
 ```bash
-python3 test_prod_guard.py      # 451 cases
-python3 mutate_prod_guard.py    # 161 mutants, all killed
+python3 test_prod_guard.py      # 534 cases
+python3 mutate_prod_guard.py    # 202 mutants, all killed
 ```
 
 The table cases are mostly replays of real commands the guard once got wrong in either direction. Each mutant removes or bends one rule ("kube contexts ignored", "invisible statements pass", "wrapper option values read as the command"…), and the tests must fail for every one: a mutant that survives is a rule with no test protecting it. CI runs both on Ubuntu and macOS (bash 3.2) with Python 3.10 and 3.14. [DESIGN.md](DESIGN.md) covers how it parses the shell and the nine review rounds that shaped it.
@@ -137,13 +135,14 @@ The table cases are mostly replays of real commands the guard once got wrong in 
 
 It guards against an agent's mistakes; it isn't a security boundary against an attacker. It models bash, plus the zsh differences found so far in where a `$( … )` ends; zsh differs in more places, such as glob qualifiers that can run code.
 
-Known gaps. In auto mode they're left to Claude Code's classifier; with permissions bypassed nothing catches them:
+Known gaps. In auto mode they're left to Claude Code's classifier; with permissions bypassed nothing catches them unless you turn on `strict`, which covers the first and last:
 
 - Arguments held in variables are read as written: `F=--force; git push $F origin main` passes.
 - Globbing isn't modelled, and neither are the words `xargs` appends from its input.
 - Code run through an interpreter is checked for AWS writes only: a `git push` inside `python3 -c "os.system(…)"` passes.
 - An env file sourced through a path the guard can't read (`. $DIR/env.sh`) selects no profile as far as the guard knows.
-- Only Bash is guarded: MCP tools and Edit/Write calls need their own hooks.
+
+MCP tools are judged by name (`list_tables` reads; `execute_sql`, `drop_table`, `get_or_create_user` don't) and by any SQL they carry, so a PROD server's tool that sounds like a read but writes will pass.
 
 ## License
 

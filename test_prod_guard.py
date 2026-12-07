@@ -35,7 +35,10 @@ MAIN = tempfile.mkdtemp(prefix="pguard-ws-")  # a fake workspace
 CONFIG = {"aws": {"prod_profiles": ["acme-prod"]}, "kubernetes": {"prod_contexts": ["prod-cluster", "live-eks"]},
           "terraform": {"prod_workspaces": ["prod"], "prod_dirs": ["infra/prod"]},
           "databases": {"prod_hosts": ["db.prod.acme.internal"], "prod_url_vars": ["PROD_DATABASE_URL"]},
-          "deploy_commands": ["vercel --prod", "fly deploy"]}
+          "deploy_commands": ["vercel --prod", "fly deploy"], "gcp": {"prod_projects": ["acme-prod-123"]},
+          "pulumi": {"prod_stacks": ["prod"]}, "docker": {"prod_images": ["ghcr.io/acme/*", "*.dkr.ecr.*.amazonaws.com/*"]},
+          "supabase": {"prod_project_refs": ["abcdprodref"]},
+          "mcp": {"prod_servers": ["prod-db"], "read_tools": ["dump_schema"]}}
 os.environ["PROD_GUARD_CONFIG"] = f"{MAIN}/prod-guard.json"
 with open(os.environ["PROD_GUARD_CONFIG"], "w") as _fh:
     json.dump(CONFIG, _fh)
@@ -44,6 +47,17 @@ for _path, _ctx in ((KUBE_DEV, "dev-cluster"), (KUBE_PROD, "prod-cluster")):
     with open(_path, "w") as _fh:
         _fh.write(f"apiVersion: v1\nkind: Config\ncurrent-context: {_ctx}\n")
 os.environ["KUBECONFIG"] = KUBE_DEV
+os.makedirs(f"{MAIN}/gcloud/configurations")  # the active gcloud configuration's project is a dev one
+with open(f"{MAIN}/gcloud/configurations/config_default", "w") as _fh:
+    _fh.write("[core]\nproject = acme-dev-1\n")
+os.environ["CLOUDSDK_CONFIG"] = f"{MAIN}/gcloud"
+os.makedirs(f"{MAIN}/gcloud-prod/configurations")  # another gcloud config folder whose active project is PROD
+with open(f"{MAIN}/gcloud-prod/configurations/config_default", "w") as _fh:
+    _fh.write("[core]\nproject = acme-prod-123\n")
+os.environ.pop("CLOUDSDK_CORE_PROJECT", None)
+os.makedirs(f"{MAIN}/supa/supabase/.temp")  # a folder linked to the PROD supabase project
+with open(f"{MAIN}/supa/supabase/.temp/project-ref", "w") as _fh:
+    _fh.write("abcdprodref\n")
 for _d, _ws in (("infra/prod", None), ("infra/dev", None), ("infra/ws", "prod")):
     os.makedirs(f"{MAIN}/{_d}/.terraform")
     if _ws:
@@ -478,6 +492,58 @@ CASES = [
     ("npx vercel --prod", MAIN, "ask"),
     ("fly deploy", MAIN, "ask"),
     ("fly status", MAIN, "allow"),
+    # --- v1.1 providers: Google Cloud, Pulumi, docker push, publishing, repo secrets, Supabase ---
+    ("gcloud compute instances list --project acme-prod-123", MAIN, "allow"),
+    ("gcloud compute instances delete vm1 --project acme-prod-123", MAIN, "ask"),
+    ("gcloud run deploy api --project=acme-prod-123 --region us-east1", MAIN, "ask"),
+    ("gcloud run deploy api", MAIN, "allow"),  # the active configuration's project is acme-dev-1
+    (f"CLOUDSDK_CONFIG={MAIN}/gcloud-prod gcloud run deploy api", MAIN, "ask"),  # ... unless the line picks a PROD one
+    ("CLOUDSDK_CORE_PROJECT=acme-prod-123 gcloud sql instances delete db", MAIN, "ask"),
+    ("gcloud config set project acme-prod-123 && gcloud run deploy api", MAIN, "ask"),
+    ("gcloud logging read 'severity>=ERROR' --project acme-prod-123", MAIN, "allow"),
+    ("CLOUDSDK_CORE_PROJECT=acme-prod-123 gsutil rm gs://b/x", MAIN, "ask"),
+    ("CLOUDSDK_CORE_PROJECT=acme-prod-123 gsutil cp gs://b/x ./x", MAIN, "allow"),  # a download
+    ("bq query --project_id=acme-prod-123 'delete from d.t where true'", MAIN, "ask"),
+    ("bq query --project_id=acme-prod-123 'select 1'", MAIN, "allow"),
+    ("gcloud run deploy api --project $P", MAIN, "ask"),  # a project the guard can't read
+    ("pulumi up --stack prod --yes", MAIN, "ask"),
+    ("pulumi up -s dev", MAIN, "allow"),
+    ("pulumi preview --stack prod", MAIN, "allow"),
+    ("pulumi up", MAIN, "ask"),  # no --stack: the guard can't tell which stack
+    ("pulumi destroy -s acme/api/prod -y", MAIN, "ask"),
+    ("pulumi state delete urn:x --stack prod", MAIN, "ask"),
+    ("docker push ghcr.io/acme/api:1.2", MAIN, "ask"),
+    ("docker push localhost:5000/api:dev", MAIN, "allow"),
+    ("docker image push 123456789012.dkr.ecr.us-east-1.amazonaws.com/api:v3", MAIN, "ask"),
+    ("docker buildx build --push -t ghcr.io/acme/api:latest .", MAIN, "ask"),
+    ("docker build -t ghcr.io/acme/api:latest .", MAIN, "allow"),  # built, not pushed
+    ("docker push $IMAGE", MAIN, "ask"),
+    ("npm publish", MAIN, "ask"),
+    ("npm publish --dry-run", MAIN, "allow"),
+    ("pnpm publish --access public", MAIN, "ask"),
+    ("yarn npm publish", MAIN, "ask"),
+    ("cargo publish --dry-run", MAIN, "allow"),
+    ("twine upload dist/*", MAIN, "ask"),
+    ("gem push acme-1.0.gem", MAIN, "ask"),
+    ("npm unpublish acme@1.0.0", MAIN, "ask"),
+    ("npm pack", MAIN, "allow"),
+    ("npx lerna publish from-package", MAIN, "ask"),
+    ("npx changeset publish", MAIN, "ask"),
+    ("gh secret set TOKEN < t.txt", API, "ask"),
+    ("gh variable set REGION --body us-east-1", API, "ask"),
+    ("gh secret list", API, "allow"),
+    ("supabase db push", f"{MAIN}/supa", "ask"),
+    ("supabase db push --local", f"{MAIN}/supa", "allow"),
+    ("supabase db diff", f"{MAIN}/supa", "allow"),
+    ("supabase db reset", f"{MAIN}/supa", "allow"),  # local unless --linked
+    ("supabase db reset --linked", f"{MAIN}/supa", "ask"),
+    ("supabase functions deploy hello --project-ref abcdprodref", MAIN, "ask"),
+    ("supabase functions deploy hello --project-ref devref", MAIN, "allow"),
+    ("supabase secrets set K=V", f"{MAIN}/supa", "ask"),
+    ("echo X=1 >> .env", MAIN, "deny"),  # plain .env is a secrets file too
+    (ENVSH + ". ./env.sh prod; aws dynamodb delete-item --table-name T --key k", TMP, "ask"),  # `.` sources like `source`
+    (ENVSH + ". ./env.sh dev; aws dynamodb delete-item --table-name T --key k", TMP, "allow"),
+    ("cp .env.example web_app/.env.example", MAIN, "allow"),
     # --- security review of the fix (2026-11-12): outer checks kept, backslash-newline, $'...' strings ---
     ("bash scripts/deploy.sh prod", TMP, "ask"),  # a nested shell still gets the outer deploy-script check
     (f'export AWS_PROFILE={P}; eval "$CMD"', MAIN, "deny"),  # ...and an eval of a variable is blocked: its code can't be seen
@@ -759,6 +825,118 @@ def check_cli(guard_path):
     return failures, count
 
 
+def check_tools(guard, guard_path):
+    """Edit/Write/MultiEdit/NotebookEdit and mcp__* tool calls: the Bash file rules, and PROD MCP servers' writes."""
+    cases = [("Write", {"file_path": f"{MAIN}/.env", "content": "X=1"}, "deny"),
+             ("Edit", {"file_path": "web_app/.env.local", "old_string": "a", "new_string": "b"}, "deny"),
+             ("Write", {"file_path": ".env.example", "content": "X="}, None),
+             ("Write", {"file_path": "src/app.py", "content": "print(1)"}, None),
+             ("Edit", {"file_path": "package-lock.json", "old_string": "1", "new_string": "2"}, "deny"),
+             ("MultiEdit", {"file_path": "api/stacks-map.js", "edits": [{"old_string": "x", "new_string": "force: true"}]}, "deny"),
+             ("Edit", {"file_path": "api/stacks-map.js", "old_string": "x", "new_string": "y"}, None),
+             ("NotebookEdit", {"notebook_path": "certs/key.pem", "new_source": "x"}, "deny"),
+             ("mcp__prod-db__query", {"sql": "select count(*) from users"}, None),
+             ("mcp__prod-db__query", {"sql": "delete from users"}, "ask"),
+             ("mcp__prod-db__list_tables", {}, None),
+             ("mcp__prod-db__getItem", {"key": "x"}, None),
+             ("mcp__prod-db__execute_sql", {"sql": "select 1"}, "ask"),
+             ("mcp__prod-db__drop_table", {"table": "t"}, "ask"),
+             ("mcp__prod-db__search", {"query": "how to update docs"}, None),  # natural language, not SQL
+             ("mcp__prod-db__dump_schema", {}, None),  # a configured read tool
+             ("mcp__dev-db__execute_sql", {"sql": "drop table t"}, None),
+             ("mcp__prod-db__get_or_create_user", {"email": "a@b.c"}, "ask"),  # a write word anywhere in the name
+             ("Write", {"file_path": ".ENV", "content": "X=1"}, "deny"),  # case: macOS paths ignore it
+             ("Edit", {"file_path": "Package-Lock.json", "old_string": "1", "new_string": "2"}, "deny")]
+    failures = 0
+    for tool, tool_input, want in cases:
+        got = guard.decide_tool(tool, tool_input, MAIN, "auto")[0]
+        if got != want:
+            failures += 1
+            print(f"FAIL tool {tool} {tool_input}: want={want} got={got}")
+    for tool, tool_input, want in (("Write", {"file_path": ".env", "content": "X=1"}, '"deny"'),
+                                   ("mcp__prod-db__execute_sql", {"sql": "x"}, '"ask"')):
+        r = subprocess.run([sys.executable, guard_path], capture_output=True, text=True, timeout=30,
+                           input=json.dumps({"tool_name": tool, "tool_input": tool_input, "cwd": MAIN}))
+        if want not in r.stdout:
+            failures += 1
+            print(f"FAIL hook for {tool}: {r.stdout or r.stderr!r}")
+    return failures, len(cases) + 2
+
+
+def check_strict(guard):
+    """strict (prod-guard.json "strict": true, or PROD_GUARD_STRICT=1) asks on two known gaps: a push whose flag or
+    branch is in a variable, and an env file sourced from a path the guard can't read."""
+    cases = [("F=--force; git push $F origin main", API, "ask", "allow"),
+             (". $DIR/env.sh; aws dynamodb delete-item --table-name T --key k", MAIN, "ask", "allow"),
+             ("git push origin feat/x", API, "allow", "allow")]
+    failures, real = 0, guard.STRICT
+    try:
+        for cmd, cwd, strict_want, normal_want in cases:
+            for strict, want in ((True, strict_want), (False, normal_want)):
+                guard.STRICT = strict
+                got = guard.decide(cmd, cwd, "auto")[0] or "allow"
+                if got != want:
+                    failures += 1
+                    print(f"FAIL strict={strict}: want={want} got={got}: {cmd!r}")
+    finally:
+        guard.STRICT = real
+    merged = guard.merge_config(guard.merge_config({}, {"strict": True}), {"strict": False})
+    failures += merged != {"strict": True}
+    return failures, len(cases) * 2 + 1
+
+
+def check_init(guard_path):
+    """init drafts prod-guard.json from PROD-named AWS profiles, kube contexts, gcloud configs, env var names and
+    project files, and --write merges it into what's there."""
+    home, proj = tempfile.mkdtemp(prefix="pguard-init-home-"), tempfile.mkdtemp(prefix="pguard-init-proj-")
+    os.makedirs(f"{home}/.aws")
+    with open(f"{home}/.aws/config", "w") as fh:
+        fh.write("[profile acme-prod]\nsso_account_id = 999988887777\nregion = us-east-1\n\n"
+                 "[profile acme-dev]\nsso_account_id = 111100002222\n")
+    with open(f"{home}/kube", "w") as fh:
+        fh.write("contexts:\n- context:\n    cluster: c1\n  name: prod-eks\n- context:\n    cluster: c2\n  name: dev\n"
+                 "current-context: dev\n")
+    os.makedirs(f"{home}/gcloud/configurations")
+    with open(f"{home}/gcloud/configurations/config_live", "w") as fh:
+        fh.write("[core]\nproject = acme-live-7\n")
+    for path, body in (("infra/prod/main.tf", "x"), ("infra/dev/main.tf", "x"), ("Pulumi.prod.yaml", "x"),
+                       ("Pulumi.dev.yaml", "x"), ("vercel.json", "{}"), ("supabase/.temp/project-ref", "refabc\n")):
+        os.makedirs(os.path.dirname(f"{proj}/{path}"), exist_ok=True)
+        with open(f"{proj}/{path}", "w") as fh:
+            fh.write(body)
+    env = {**os.environ, "HOME": home, "KUBECONFIG": f"{home}/kube", "CLOUDSDK_CONFIG": f"{home}/gcloud",
+           "PROD_DATABASE_URL": "postgres://u:secret@db/app", "PROD_GUARD_CONFIG": ""}
+    env.pop("AWS_CONFIG_FILE", None)
+    r = subprocess.run([sys.executable, guard_path, "init", "--dir", proj, "--json"], capture_output=True, text=True,
+                       env=env, timeout=60)
+    failures = 0
+    try:
+        out = json.loads(r.stdout)
+    except ValueError:
+        out = {"proposal": {}, "notes": []}
+    want = {"aws": {"prod_profiles": ["acme-prod"], "prod_accounts": ["999988887777"]},
+            "kubernetes": {"prod_contexts": ["prod-eks"]}, "gcp": {"prod_projects": ["acme-live-7"]},
+            "databases": {"prod_url_vars": ["PROD_DATABASE_URL"]}, "terraform": {"prod_dirs": ["infra/prod"]},
+            "pulumi": {"prod_stacks": ["prod"]}, "deploy_commands": ["vercel --prod"]}
+    if out.get("proposal") != want:
+        failures += 1
+        print(f"FAIL init proposal: {out.get('proposal')!r} {r.stderr[-300:]!r}")
+    if "secret" in r.stdout or not any("refabc" in n for n in out.get("notes", [])):
+        failures += 1
+        print("FAIL init: a secret value leaked, or the linked supabase project wasn't noted")
+    os.makedirs(f"{proj}/.claude")
+    with open(f"{proj}/.claude/prod-guard.json", "w") as fh:
+        json.dump({"protected_repos": ["keep-me"]}, fh)
+    for _ in range(2):  # written twice: the second run changes nothing
+        subprocess.run([sys.executable, guard_path, "init", "--dir", proj, "--write"], capture_output=True, text=True,
+                       env=env, timeout=60)
+    written = json.load(open(f"{proj}/.claude/prod-guard.json"))
+    if written.get("protected_repos") != ["keep-me"] or written.get("aws") != want["aws"]:
+        failures += 1
+        print(f"FAIL init --write merge: {written!r}")
+    return failures, 3
+
+
 def check_wrapper():
     """The bash fast path must hand case variants (`sls deploy -s PROD`) to the Python guard, not skip them."""
     wrapper = os.path.join(HERE, "prod-guard.sh")
@@ -786,8 +964,13 @@ def main():
     mode_failures, mode_cases = check_modes(guard)
     config_failures, config_cases = check_config(guard, guard_path)
     cli_failures, cli_cases = check_cli(guard_path)
-    failures += check_wrapper() + merge_failures + mode_failures + config_failures + cli_failures
-    total = len(CASES) + 1 + merge_cases + mode_cases + config_cases + cli_cases
+    tool_failures, tool_cases = check_tools(guard, guard_path)
+    strict_failures, strict_cases = check_strict(guard)
+    init_failures, init_cases = check_init(guard_path)
+    failures += (check_wrapper() + merge_failures + mode_failures + config_failures + cli_failures + tool_failures
+                 + strict_failures + init_failures)
+    total = (len(CASES) + 1 + merge_cases + mode_cases + config_cases + cli_cases + tool_cases + strict_cases
+             + init_cases)
     print(f"{total - failures}/{total} passed")
     sys.exit(1 if failures else 0)
 

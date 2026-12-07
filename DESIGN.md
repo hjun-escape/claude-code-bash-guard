@@ -21,6 +21,12 @@ A command counts as PROD when **its own command line or environment selects PROD
 - **Databases:** a configured host anywhere on the line or in `PGHOST` / `DATABASE_URL` / `MYSQL_HOST`, or a configured
   URL variable referenced by name.
 
+- **Google Cloud:** `--project` / `--project_id`, else the line's `gcloud config set project`, else
+  `$CLOUDSDK_CORE_PROJECT`, else the active configuration under `$CLOUDSDK_CONFIG` (or `~/.config/gcloud`). The verb is
+  the first word that names one (`list`, `describe`, `delete`, `deploy`…); an unknown verb counts as a write.
+- **Pulumi:** `--stack` / `-s`; with no stack named the guard can't tell, so a state change asks.
+- **Supabase:** `--project-ref`, else `supabase/.temp/project-ref` in the working directory or up to three parents.
+
 With nothing selected, it looks at **the code the command will run** (`python -c`, `node -e`, a heredoc, a script
 written earlier in the same command, or the script file on disk). It asks only if that code both selects a PROD
 profile and makes an AWS **write** call: boto3 verbs, SDK v3 `*Command` classes, DocumentClient writes, CLI write
@@ -29,6 +35,14 @@ clients the same idea applies to SQL (`-c`, `-e`, `-f`, a heredoc): visible read
 anything it can't see asks.
 
 A bare mention of the account id (in an ARN, a CDK account map, or docs) is data, not credential use.
+
+## Other tools
+
+The plugin also registers the hook for Edit, Write, MultiEdit and NotebookEdit, which get the same secret- and
+lock-file rules as Bash writes, and for `mcp__*` tools. For an MCP server named in `mcp.prod_servers`, a tool is a read
+when its name starts with a read verb (`get`, `list`, `describe`, `query`…) and holds no write word (`create`,
+`delete`, `execute`, `update`…), or when it's listed in `mcp.read_tools`; a read tool whose name mentions SQL, or whose
+`sql` / `statement` argument holds a writing statement, still asks. Everything else on a PROD server asks.
 
 ## The shell it understands
 
