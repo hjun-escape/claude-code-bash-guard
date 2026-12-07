@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Table tests for bash_guard.py. Run: python3 test_bash_guard.py [path/to/bash_guard.py]
+"""Table tests for prod_guard.py. Run: python3 test_prod_guard.py [path/to/prod_guard.py]
 
 The optional path lets you mutation-test the guard (or test a candidate before swapping it in): point it at a
-copy and every case must still hold. Runs offline (BASH_GUARD_OFFLINE=1): gh lookups return "unknown", which
+copy and every case must still hold. Runs offline (PROD_GUARD_OFFLINE=1): gh lookups return "unknown", which
 must ask. Fixtures live in temp dirs — a fake workspace with two git repos (acme/api and acme/web_app) and a
 scripts dir — never real repo files, whose contents depend on the branch checked out.
 """
@@ -15,13 +15,40 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 
-os.environ["BASH_GUARD_OFFLINE"] = "1"
-os.environ["BASH_GUARD_PROD_ACCOUNT"] = "111111111111"
-os.environ["BASH_GUARD_PROTECTED_REPO"] = "web_app"
-os.environ["BASH_GUARD_PROD_ON_MERGE"] = "site:main"  # a public site published from main
 HERE = os.path.dirname(os.path.abspath(__file__))
-MAIN = tempfile.mkdtemp(prefix="bash-guard-ws-")  # a fake workspace
+# Hermetic: a temporary HOME (no ~/.claude/prod-guard.json, ~/.kube/config or global git config of the machine running
+# the tests), no project dir, and every PROD fact set here.
+os.environ["HOME"] = tempfile.mkdtemp(prefix="pguard-home-")
+os.environ.pop("CLAUDE_PROJECT_DIR", None)
+for _v in ("TF_WORKSPACE", "PGHOST", "DATABASE_URL", "MYSQL_HOST", "PROD_GUARD_LOG", "PROD_GUARD_LOG_ONLY"):
+    os.environ.pop(_v, None)
+for _v in [k for k in os.environ if k.startswith("BASH_GUARD_")]:  # the pre-1.0 names, from a developer's shell
+    os.environ.pop(_v)
+os.environ["PROD_GUARD_OFFLINE"] = "1"
+os.environ["PROD_GUARD_PROD_ACCOUNT"] = "111111111111"
+os.environ["PROD_GUARD_PROTECTED_REPO"] = "web_app"
+os.environ["PROD_GUARD_PROD_ON_MERGE"] = "site:main"  # a public site published from main
+MAIN = tempfile.mkdtemp(prefix="pguard-ws-")  # a fake workspace
+# The rest of the PROD facts come from a config file, the way most users set them.
+CONFIG = {"aws": {"prod_profiles": ["acme-prod"]}, "kubernetes": {"prod_contexts": ["prod-cluster", "live-eks"]},
+          "terraform": {"prod_workspaces": ["prod"], "prod_dirs": ["infra/prod"]},
+          "databases": {"prod_hosts": ["db.prod.acme.internal"], "prod_url_vars": ["PROD_DATABASE_URL"]},
+          "deploy_commands": ["vercel --prod", "fly deploy"]}
+os.environ["PROD_GUARD_CONFIG"] = f"{MAIN}/prod-guard.json"
+with open(os.environ["PROD_GUARD_CONFIG"], "w") as _fh:
+    json.dump(CONFIG, _fh)
+KUBE_DEV, KUBE_PROD = f"{MAIN}/kube-dev.yaml", f"{MAIN}/kube-prod.yaml"
+for _path, _ctx in ((KUBE_DEV, "dev-cluster"), (KUBE_PROD, "prod-cluster")):
+    with open(_path, "w") as _fh:
+        _fh.write(f"apiVersion: v1\nkind: Config\ncurrent-context: {_ctx}\n")
+os.environ["KUBECONFIG"] = KUBE_DEV
+for _d, _ws in (("infra/prod", None), ("infra/dev", None), ("infra/ws", "prod")):
+    os.makedirs(f"{MAIN}/{_d}/.terraform")
+    if _ws:
+        with open(f"{MAIN}/{_d}/.terraform/environment", "w") as _fh:
+            _fh.write(_ws + "\n")
 WEB, API = f"{MAIN}/web_app", f"{MAIN}/api"
 for _d, _url in ((WEB, "git@github.com:acme/web_app.git"), (API, "git@github.com:acme/api.git")):
     os.makedirs(_d)
@@ -32,9 +59,11 @@ for _d in ("payments-service", "mobile_app"):
 P = "111111111111_AdministratorAccess"
 DEV = "222222222222_AdministratorAccess"
 
-TMP = tempfile.mkdtemp(prefix="bash-guard-test-")
+TMP = tempfile.mkdtemp(prefix="pguard-test-")
 os.makedirs(f"{TMP}/scripts")
 FIXTURES = {
+    "read.sql": "select count(*) from users;\n",
+    "write.sql": "alter table users add column x int;\n",
     # implements the house --apply switch: a dry run unless --apply is passed
     "fake-backfill.js": "const apply = process.argv.includes('--apply');\n"
                         "if (apply) await ddb.send(new UpdateCommand({ TableName: 'T', Key: {} }));\n",
@@ -391,6 +420,64 @@ CASES = [
     ("AWS_PROFILE=$(cat p.txt) aws dynamodb delete-item --table-name T --key k", MAIN, "ask"),
     (f"P={P}; AWS_PROFILE=$P aws dynamodb scan --table-name T", MAIN, "allow"),  # reads still pass
     ("AWS_PROFILE=$P aws s3 ls", MAIN, "allow"),
+    # --- what PROD means comes from config (prod-guard.json): AWS profile names, Kubernetes contexts, Terraform
+    # workspaces and directories, database hosts, deploy commands. Reads pass; writes ask. ---
+    ("aws dynamodb delete-item --table-name T --key k --profile acme-prod", MAIN, "ask"),  # a PROD profile name
+    ("AWS_PROFILE=acme-prod aws s3 ls", MAIN, "allow"),
+    ("aws dynamodb delete-item --table-name T --key k --profile acme-prod-readonly", MAIN, "allow"),  # whole names only
+    ("python3 -c \"import boto3; boto3.Session(profile_name='acme-prod').client('s3').delete_object(Bucket='b', Key='k')\"", MAIN, "ask"),
+    ("python3 -c \"import boto3; boto3.Session(profile_name='acme-prod').client('s3').list_buckets()\"", MAIN, "allow"),
+    ("kubectl get pods --context prod-cluster", MAIN, "allow"),
+    ("kubectl delete pod x --context prod-cluster", MAIN, "ask"),
+    ("kubectl --context=prod-cluster apply -f x.yaml", MAIN, "ask"),
+    ("kubectl delete pod x", MAIN, "allow"),  # the current context (KUBECONFIG) is dev-cluster
+    (f"KUBECONFIG={KUBE_PROD} kubectl delete pod x", MAIN, "ask"),  # ... unless the line points at a PROD one
+    (f"kubectl --kubeconfig {KUBE_PROD} scale deploy x --replicas 0", MAIN, "ask"),
+    ("kubectl config use-context prod-cluster && kubectl scale deploy x --replicas 0", MAIN, "ask"),
+    ("kubectl rollout status deploy/x --context prod-cluster", MAIN, "allow"),
+    ("kubectl rollout restart deploy/x --context prod-cluster", MAIN, "ask"),
+    ("kubectl exec -it x --context prod-cluster -- sh", MAIN, "ask"),
+    ("kubectl auth can-i delete pods --context prod-cluster", MAIN, "allow"),
+    ("kubectl logs x -n prod --context prod-cluster --tail 50", MAIN, "allow"),
+    ("helm upgrade app ./chart --kube-context prod-cluster", MAIN, "ask"),
+    ("helm list --kube-context prod-cluster", MAIN, "allow"),
+    ("kubectl delete pod x --context $CTX", MAIN, "ask"),  # a context the guard can't read may be PROD
+    (f"AWS_PROFILE={P} kubectl delete pod x", MAIN, "ask"),  # EKS under PROD AWS credentials
+    (f"AWS_PROFILE={P} kubectl get pods", MAIN, "allow"),
+    ("terraform plan", f"{MAIN}/infra/prod", "allow"),
+    ("terraform apply", f"{MAIN}/infra/prod", "ask"),  # a PROD directory
+    ("terraform -chdir=infra/prod apply -auto-approve", MAIN, "ask"),
+    ("terraform apply", f"{MAIN}/infra/dev", "allow"),
+    ("TF_WORKSPACE=prod terraform destroy", f"{MAIN}/infra/dev", "ask"),
+    ("terraform apply", f"{MAIN}/infra/ws", "ask"),  # .terraform/environment selects the prod workspace
+    ("terraform state rm aws_instance.x", f"{MAIN}/infra/prod", "ask"),
+    ("terraform state list", f"{MAIN}/infra/prod", "allow"),
+    ("tofu apply", f"{MAIN}/infra/prod", "ask"),
+    ("terragrunt run-all apply", f"{MAIN}/infra/prod", "ask"),
+    ("TF_WORKSPACE=$W terraform apply", f"{MAIN}/infra/dev", "ask"),
+    (f"AWS_PROFILE={P} terraform apply", f"{MAIN}/infra/dev", "ask"),
+    ('psql -h db.prod.acme.internal -c "select count(*) from users"', MAIN, "allow"),
+    ('psql -h db.prod.acme.internal -c "delete from users where id = 1"', MAIN, "ask"),
+    ('psql "$PROD_DATABASE_URL" -c "update t set x = 1"', MAIN, "ask"),
+    ('psql "$PROD_DATABASE_URL" -c "select 1"', MAIN, "allow"),
+    ("psql -h db.prod.acme.internal", MAIN, "ask"),  # interactive: the statements aren't visible
+    ("psql -h db.prod.acme.internal <<'SQL'\nselect 1;\nSQL", MAIN, "allow"),
+    ("psql -h db.prod.acme.internal <<'SQL'\ndrop table t;\nSQL", MAIN, "ask"),
+    ("psql -h db.prod.acme.internal -f scripts/read.sql", TMP, "allow"),
+    ("psql -h db.prod.acme.internal -f scripts/write.sql", TMP, "ask"),
+    ("psql -h db.prod.acme.internal -f scripts/missing.sql", TMP, "ask"),
+    ('psql -h localhost -c "delete from users"', MAIN, "allow"),
+    ('mysql -h db.prod.acme.internal -e "TRUNCATE t"', MAIN, "ask"),
+    ("mongosh mongodb+srv://db.prod.acme.internal/app --eval 'db.users.deleteMany({})'", MAIN, "ask"),
+    ("mongosh mongodb+srv://db.prod.acme.internal/app --eval 'db.users.countDocuments()'", MAIN, "allow"),
+    ('PGHOST=db.prod.acme.internal psql -c "delete from t"', MAIN, "ask"),
+    ('export DATABASE_URL=postgres://u@db.prod.acme.internal/app; psql "$DATABASE_URL" -c "delete from t"', MAIN, "ask"),
+    ("vercel --prod", MAIN, "ask"),
+    ("vercel deploy --prod", MAIN, "ask"),
+    ("vercel deploy", MAIN, "allow"),
+    ("npx vercel --prod", MAIN, "ask"),
+    ("fly deploy", MAIN, "ask"),
+    ("fly status", MAIN, "allow"),
     # --- security review of the fix (2026-11-12): outer checks kept, backslash-newline, $'...' strings ---
     ("bash scripts/deploy.sh prod", TMP, "ask"),  # a nested shell still gets the outer deploy-script check
     (f'export AWS_PROFILE={P}; eval "$CMD"', MAIN, "deny"),  # ...and an eval of a variable is blocked: its code can't be seen
@@ -469,7 +556,7 @@ CASES = [
 
 
 def load(path):
-    spec = importlib.util.spec_from_file_location("bash_guard_under_test", path)
+    spec = importlib.util.spec_from_file_location("prod_guard_under_test", path)
     assert spec and spec.loader, f"cannot load {path}"
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
@@ -537,13 +624,13 @@ def check_modes(guard):
         sys.stdin = io.StringIO(json.dumps({"tool_input": {"command": var}, "cwd": MAIN, "permission_mode": mode}))
         try:
             with contextlib.redirect_stdout(buf):
-                guard.main()
+                guard.main([])
         finally:
             sys.stdin = real_stdin
         if (want and want not in buf.getvalue()) or (not want and buf.getvalue().strip()):
             failures += 1
             print(f"FAIL main() in {mode}: {buf.getvalue()!r}")
-    wrapper = os.path.join(HERE, "bash-guard.sh")  # and end to end through the real hook (not a mutant)
+    wrapper = os.path.join(HERE, "prod-guard.sh")  # and end to end through the real hook (not a mutant)
     for mode, want in (("auto", ""), ("bypassPermissions", '"deny"')):
         data = json.dumps({"tool_input": {"command": var}, "cwd": MAIN, "permission_mode": mode})
         r = subprocess.run(["bash", wrapper], input=data, capture_output=True, text=True, timeout=30)
@@ -553,9 +640,128 @@ def check_modes(guard):
     return failures, len(cases) + 4
 
 
+def check_config(guard, guard_path):
+    """prod-guard.json: lists union across files (a project can add PROD facts, never remove them); an unknown key, a
+    wrong type or a file that doesn't parse is refused, and a broken config makes every command ask."""
+    failures, count = 0, 0
+
+    def expect(ok, what):
+        nonlocal failures, count
+        count += 1
+        if not ok:
+            failures += 1
+            print(f"FAIL config: {what}")
+    cfg = guard.merge_config({}, {"aws": {"prod_accounts": ["1"]}, "protected_repos": ["a"]})
+    guard.merge_config(cfg, {"aws": {"prod_accounts": ["2", "1"]}, "protected_repos": ["b"]})
+    expect(cfg == {"aws": {"prod_accounts": ["1", "2"]}, "protected_repos": ["a", "b"]}, f"lists union: {cfg}")
+    for bad in ({"aws": {"prod_account": ["1"]}}, {"prod_repos": ["x"]}, {"aws": {"prod_accounts": "1"}},
+                {"protected_repos": "x"}, ["x"]):
+        try:
+            guard.merge_config({}, bad)
+            expect(False, f"accepted {bad!r}")
+        except ValueError:
+            expect(True, "")
+    expect(os.environ["PROD_GUARD_CONFIG"] in guard.load_config()["_files"], "PROD_GUARD_CONFIG is read")
+    real = guard.CONFIG_ERROR
+    try:
+        guard.CONFIG_ERROR = "prod-guard.json: Expecting value"
+        decision, why = guard.decide("ls", MAIN, "auto")
+        expect(decision == "ask" and "config error" in why, "a broken config asks")
+    finally:
+        guard.CONFIG_ERROR = real
+    bad_path = f"{MAIN}/broken.json"
+    with open(bad_path, "w") as fh:
+        fh.write("{ not json")
+    data = json.dumps({"tool_input": {"command": "ls"}, "cwd": MAIN, "permission_mode": "auto"})
+    r = subprocess.run([sys.executable, guard_path], input=data, capture_output=True, text=True, timeout=30,
+                       env={**os.environ, "PROD_GUARD_CONFIG": bad_path})
+    expect('"ask"' in r.stdout and "config error" in r.stdout, f"the hook with a broken file: {r.stdout or r.stderr!r}")
+    return failures, count
+
+
+def check_cli(guard_path):
+    """explain (exit 0 none, 1 ask, 2 block), replay over a fake transcripts folder, log-only mode: run as the user
+    would, against the guard file under test."""
+    failures, count = 0, 0
+
+    def expect(ok, what):
+        nonlocal failures, count
+        count += 1
+        if not ok:
+            failures += 1
+            print(f"FAIL cli: {what}")
+
+    def run(*args, stdin=None, env=None):
+        return subprocess.run([sys.executable, guard_path, *args], input=stdin, capture_output=True, text=True,
+                              timeout=120, env={**os.environ, **(env or {})})
+    r = run("explain", "--cwd", API, "--", "git", "push", "--force", "origin", "x")
+    expect(r.returncode == 1 and "ASK" in r.stdout and "force" in r.stdout, f"explain a force push: {r.stdout!r}")
+    r = run("explain", "--cwd", MAIN, "--mode", "bypassPermissions", "S=/tmp/s; $S/bin/python x.py lock")
+    expect(r.returncode == 2 and "BLOCK" in r.stdout, f"explain an unseen program, bypassed: {r.stdout!r}")
+    r = run("explain", "--cwd", MAIN, "--mode", "auto", "S=/tmp/s; $S/bin/python x.py lock")
+    expect(r.returncode == 0 and "Claude Code decides" in r.stdout, f"explain it in auto mode: {r.stdout!r}")
+    r = run("explain", "--cwd", MAIN, "ls -la")
+    expect(r.returncode == 0 and "never starts the guard" in r.stdout, f"explain a fast-path skip: {r.stdout!r}")
+    r = run("explain", "--cwd", MAIN, "kubectl delete pod x --context live-eks")  # no built-in trigger word
+    expect(r.returncode == 1, f"a config word reaches the guard: {r.stdout!r}")
+    projects = f"{TMP}/projects"
+    os.makedirs(f"{projects}/p1", exist_ok=True)
+
+    def call(cmd, cwd):
+        return json.dumps({"cwd": cwd, "message": {"content": [{"type": "tool_use", "name": "Bash",
+                                                                "input": {"command": cmd}}]}})
+    with open(f"{projects}/p1/s1.jsonl", "w") as fh:
+        for c in ("git push --force origin x", "git push --force origin x", "API_TOKEN=abcdef0123456789 git push -f origin y",
+                  "gh pr merge 7 --squash",
+                  "echo hi", "kubectl delete pod x --context prod-cluster"):
+            fh.write(call(c, API) + "\n")
+        fh.write('{"type": "summary", "note": "not a tool call: Bash"}\n')
+    with open(f"{projects}/p1/old.jsonl", "w") as fh:
+        fh.write(call("gh release create v9 --target main", API) + "\n")
+    os.utime(f"{projects}/p1/old.jsonl", (time.time() - 30 * 86400,) * 2)
+    r = run("replay", "--projects", projects, "--days", "14", "--json")
+    try:
+        out = json.loads(r.stdout)
+    except ValueError:
+        out = {}
+    expect(out.get("commands") == 5 and out.get("asked") == 4 and out.get("reached_guard") == 4,
+           f"replay counts (one duplicate, one skipped, one old file): {r.stdout[:300]!r}")
+    samples = " ".join(s for g in out.get("reasons", []) for s in g["samples"])
+    expect("API_TOKEN=<redacted>" in samples and "abcdef0123" not in samples, f"replay redacts: {samples!r}")
+    reasons = [g["reason"] for g in out.get("reasons", [])]
+    expect(any("CLEAN" in r and "UNSTABLE" in r for r in reasons) or not any("pr merge" in r for r in reasons),
+           f"a reason stays whole: {reasons!r}")
+    r = run("replay", "--projects", projects, "--days", "60", "--json")
+    expect('"asked": 5' in r.stdout, f"replay --days reaches the older file: {r.stdout[:200]!r}")
+    log = f"{TMP}/guard.log"
+    data = json.dumps({"tool_input": {"command": "git push --force origin x"}, "cwd": API, "permission_mode": "auto"})
+    r = run(stdin=data, env={"PROD_GUARD_LOG_ONLY": "1", "PROD_GUARD_LOG": log})
+    lines = open(log).read().splitlines() if os.path.exists(log) else []
+    expect(r.stdout.strip() == "" and len(lines) == 1 and json.loads(lines[0])["decision"] == "ask",
+           f"log-only logs and never enforces: {r.stdout!r} {lines!r}")
+    r = run(stdin=data, env={"PROD_GUARD_LOG": log})
+    expect('"ask"' in r.stdout and len(open(log).read().splitlines()) == 2, "PROD_GUARD_LOG logs and still asks")
+    wrapper = os.path.join(HERE, "prod-guard.sh")  # the real fast path reads the config's words with jq
+    for cmd, want in (("kubectl delete pod x --context live-eks", '"ask"'), ("kubectl delete pod x --context dev", "")):
+        data = json.dumps({"tool_input": {"command": cmd}, "cwd": MAIN, "permission_mode": "auto"})
+        r = subprocess.run(["bash", wrapper], input=data, capture_output=True, text=True, timeout=30)
+        expect((want in r.stdout) if want else not r.stdout.strip(), f"wrapper fast path on {cmd!r}: {r.stdout!r}")
+    legacy = {k: v for k, v in os.environ.items() if k != "PROD_GUARD_PROD_ACCOUNT"}
+    legacy["BASH_GUARD_PROD_ACCOUNT"] = "999999999999"  # the pre-1.0 name still selects PROD
+    r = subprocess.run([sys.executable, guard_path, "explain", "--cwd", MAIN, "--",
+                        "aws dynamodb delete-item --table-name T --key k --profile 999999999999_Admin"],
+                       capture_output=True, text=True, timeout=60, env=legacy)
+    expect(r.returncode == 1, f"BASH_GUARD_PROD_ACCOUNT still works: {r.stdout!r}")
+    r = run("doctor")
+    expect(r.returncode == 0 and "prod-cluster" in r.stdout and "live-eks" in r.stdout, f"doctor: {r.stdout[-300:]!r}")
+    r = run("doctor", env={"PROD_GUARD_CONFIG": f"{MAIN}/broken.json"})
+    expect(r.returncode == 1 and "CONFIG ERROR" in r.stdout, f"doctor on a broken config: {r.stdout[-200:]!r}")
+    return failures, count
+
+
 def check_wrapper():
     """The bash fast path must hand case variants (`sls deploy -s PROD`) to the Python guard, not skip them."""
-    wrapper = os.path.join(HERE, "bash-guard.sh")
+    wrapper = os.path.join(HERE, "prod-guard.sh")
     data = json.dumps({"tool_input": {"command": "sls deploy -s PROD"}, "cwd": API})
     r = subprocess.run(["bash", wrapper], input=data, capture_output=True, text=True, timeout=30)
     if '"ask"' in r.stdout:
@@ -565,7 +771,8 @@ def check_wrapper():
 
 
 def main():
-    guard = load(sys.argv[1] if len(sys.argv) > 1 else os.path.join(HERE, "bash_guard.py"))
+    guard_path = sys.argv[1] if len(sys.argv) > 1 else os.path.join(HERE, "prod_guard.py")
+    guard = load(guard_path)
     for name in PINNED:  # the test's own pinned scripts, the way TRUSTED_SCRIPTS pins real ones
         guard.TRUSTED_SCRIPTS[hashlib.sha256(FIXTURES[name].encode()).hexdigest()] = f"test fixture {name}"
     failures = 0
@@ -577,8 +784,10 @@ def main():
             print(f"FAIL want={want} got={got}: {cmd!r} (cwd={os.path.relpath(cwd, MAIN)})\n     {deny or ask}")
     merge_failures, merge_cases = check_merge_states(guard)
     mode_failures, mode_cases = check_modes(guard)
-    failures += check_wrapper() + merge_failures + mode_failures
-    total = len(CASES) + 1 + merge_cases + mode_cases
+    config_failures, config_cases = check_config(guard, guard_path)
+    cli_failures, cli_cases = check_cli(guard_path)
+    failures += check_wrapper() + merge_failures + mode_failures + config_failures + cli_failures
+    total = len(CASES) + 1 + merge_cases + mode_cases + config_cases + cli_cases
     print(f"{total - failures}/{total} passed")
     sys.exit(1 if failures else 0)
 
