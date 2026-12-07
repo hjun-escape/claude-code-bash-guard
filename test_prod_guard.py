@@ -937,6 +937,55 @@ def check_init(guard_path):
     return failures, 3
 
 
+def check_allow_writes(guard):
+    """allow_writes lifts the secret- and lock-file blocks for the paths it names (a .env copied into a worktree), and
+    nothing else: a relative pattern is project-relative, an absolute or ~/ pattern absolute, matching is case-sensitive,
+    and the stacks-map force: true rule stays."""
+    for d in ("wt/x", "other", "web", "abs"):
+        os.makedirs(f"{MAIN}/{d}", exist_ok=True)
+    home = os.environ["HOME"]
+    patterns = ["wt/*/.env", "web/.env.production", f"{MAIN}/abs/package-lock.json", "~/dotfiles/.env", "api/stacks-map.js"]
+    bash = [("cp ../a/.env .env", f"{MAIN}/wt/x", "allow"),
+            ("cp ../a/.env .env", f"{MAIN}/other", "deny"),
+            ("mv .env /tmp/b && mv /tmp/b .env", f"{MAIN}/wt/x", "allow"),
+            ("cp ../a/.env.local .env.local", f"{MAIN}/wt/x", "deny"),  # the pattern names .env only
+            ("cp ../a/.env .ENV", f"{MAIN}/wt/x", "deny"),  # case-sensitive: never more than it names
+            ("cp /tmp/l package-lock.json", f"{MAIN}/abs", "allow"),
+            ("cp /tmp/l package-lock.json", f"{MAIN}/other", "deny")]
+    tools = [("Write", {"file_path": f"{MAIN}/wt/x/.env", "content": "A=1"}, None),
+             ("Write", {"file_path": f"{MAIN}/other/.env", "content": "A=1"}, "deny"),
+             ("Edit", {"file_path": f"{MAIN}/web/.env.production", "old_string": "a", "new_string": "b"}, None),
+             ("Edit", {"file_path": f"{MAIN}/web/.env.local", "old_string": "a", "new_string": "b"}, "deny"),
+             ("Write", {"file_path": f"{home}/dotfiles/.env", "content": "A=1"}, None),
+             ("Edit", {"file_path": f"{MAIN}/api/stacks-map.js", "old_string": "x", "new_string": "force: true"}, "deny")]
+    failures, real, real_dir = 0, guard.ALLOW_WRITES, os.environ.get("CLAUDE_PROJECT_DIR")
+    try:
+        guard.ALLOW_WRITES = patterns
+        os.environ["CLAUDE_PROJECT_DIR"] = MAIN
+        for cmd, cwd, want in bash:
+            got = guard.decide(cmd, cwd, "auto")[0] or "allow"
+            if got != want:
+                failures += 1
+                print(f"FAIL allow_writes: want={want} got={got}: {cmd!r} in {os.path.relpath(cwd, MAIN)}")
+        for tool, inp, want in tools:
+            got = guard.decide_tool(tool, inp, MAIN, "auto")[0]
+            if got != want:
+                failures += 1
+                print(f"FAIL allow_writes {tool} {inp.get('file_path')}: want={want} got={got}")
+        os.environ.pop("CLAUDE_PROJECT_DIR")  # without a project folder a relative pattern matches nothing
+        got = guard.decide("cp ../a/.env .env", f"{MAIN}/wt/x", "auto")[0] or "allow"
+        if got != "deny":
+            failures += 1
+            print(f"FAIL allow_writes with no project folder: got={got}")
+    finally:
+        guard.ALLOW_WRITES = real
+        if real_dir is None:
+            os.environ.pop("CLAUDE_PROJECT_DIR", None)
+        else:
+            os.environ["CLAUDE_PROJECT_DIR"] = real_dir
+    return failures, len(bash) + len(tools) + 1
+
+
 def check_wrapper():
     """The bash fast path must hand case variants (`sls deploy -s PROD`) to the Python guard, not skip them."""
     wrapper = os.path.join(HERE, "prod-guard.sh")
@@ -967,10 +1016,11 @@ def main():
     tool_failures, tool_cases = check_tools(guard, guard_path)
     strict_failures, strict_cases = check_strict(guard)
     init_failures, init_cases = check_init(guard_path)
+    allow_failures, allow_cases = check_allow_writes(guard)
     failures += (check_wrapper() + merge_failures + mode_failures + config_failures + cli_failures + tool_failures
-                 + strict_failures + init_failures)
+                 + strict_failures + init_failures + allow_failures)
     total = (len(CASES) + 1 + merge_cases + mode_cases + config_cases + cli_cases + tool_cases + strict_cases
-             + init_cases)
+             + init_cases + allow_cases)
     print(f"{total - failures}/{total} passed")
     sys.exit(1 if failures else 0)
 

@@ -143,6 +143,10 @@
     "strict": {
       "type": "boolean",
       "description": "also ask on known gaps (a push flag in a variable, an unreadable env file)"
+    },
+    "allow_writes": {
+      "$ref": "#/$defs/names",
+      "description": "glob patterns for secret or lock files the agent may write anyway (relative = project-relative); loosens a rule, keep it narrow"
     }
   }
 }
