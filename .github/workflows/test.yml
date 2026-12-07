@@ -23,7 +23,7 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - name: Table, config, mode and CLI tests
-        run: python3 test_bash_guard.py
+        run: python3 test_prod_guard.py
 
   mutants:
     name: mutation tests (every rule has a test that fails without it)
@@ -33,4 +33,4 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.14"
-      - run: python3 mutate_bash_guard.py
+      - run: python3 mutate_prod_guard.py

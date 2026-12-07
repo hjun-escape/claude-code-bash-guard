@@ -1,5 +1,5 @@
 {
-  "$schema": "https://raw.githubusercontent.com/hjun-escape/claude-code-bash-guard/main/bash-guard.schema.json",
+  "$schema": "https://raw.githubusercontent.com/hjun-escape/prod-guard/main/prod-guard.schema.json",
   "aws": {
     "prod_accounts": ["123456789012"],
     "prod_profiles": ["acme-prod"]

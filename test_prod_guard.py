@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Table tests for bash_guard.py. Run: python3 test_bash_guard.py [path/to/bash_guard.py]
+"""Table tests for prod_guard.py. Run: python3 test_prod_guard.py [path/to/prod_guard.py]
 
 The optional path lets you mutation-test the guard (or test a candidate before swapping it in): point it at a
-copy and every case must still hold. Runs offline (BASH_GUARD_OFFLINE=1): gh lookups return "unknown", which
+copy and every case must still hold. Runs offline (PROD_GUARD_OFFLINE=1): gh lookups return "unknown", which
 must ask. Fixtures live in temp dirs — a fake workspace with two git repos (acme/api and acme/web_app) and a
 scripts dir — never real repo files, whose contents depend on the branch checked out.
 """
@@ -18,24 +18,26 @@ import tempfile
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-# Hermetic: a temporary HOME (no ~/.claude/bash-guard.json, ~/.kube/config or global git config of the machine running
+# Hermetic: a temporary HOME (no ~/.claude/prod-guard.json, ~/.kube/config or global git config of the machine running
 # the tests), no project dir, and every PROD fact set here.
-os.environ["HOME"] = tempfile.mkdtemp(prefix="bash-guard-home-")
+os.environ["HOME"] = tempfile.mkdtemp(prefix="pguard-home-")
 os.environ.pop("CLAUDE_PROJECT_DIR", None)
-for _v in ("TF_WORKSPACE", "PGHOST", "DATABASE_URL", "MYSQL_HOST", "BASH_GUARD_LOG", "BASH_GUARD_LOG_ONLY"):
+for _v in ("TF_WORKSPACE", "PGHOST", "DATABASE_URL", "MYSQL_HOST", "PROD_GUARD_LOG", "PROD_GUARD_LOG_ONLY"):
     os.environ.pop(_v, None)
-os.environ["BASH_GUARD_OFFLINE"] = "1"
-os.environ["BASH_GUARD_PROD_ACCOUNT"] = "111111111111"
-os.environ["BASH_GUARD_PROTECTED_REPO"] = "web_app"
-os.environ["BASH_GUARD_PROD_ON_MERGE"] = "site:main"  # a public site published from main
-MAIN = tempfile.mkdtemp(prefix="bash-guard-ws-")  # a fake workspace
+for _v in [k for k in os.environ if k.startswith("BASH_GUARD_")]:  # the pre-1.0 names, from a developer's shell
+    os.environ.pop(_v)
+os.environ["PROD_GUARD_OFFLINE"] = "1"
+os.environ["PROD_GUARD_PROD_ACCOUNT"] = "111111111111"
+os.environ["PROD_GUARD_PROTECTED_REPO"] = "web_app"
+os.environ["PROD_GUARD_PROD_ON_MERGE"] = "site:main"  # a public site published from main
+MAIN = tempfile.mkdtemp(prefix="pguard-ws-")  # a fake workspace
 # The rest of the PROD facts come from a config file, the way most users set them.
 CONFIG = {"aws": {"prod_profiles": ["acme-prod"]}, "kubernetes": {"prod_contexts": ["prod-cluster", "live-eks"]},
           "terraform": {"prod_workspaces": ["prod"], "prod_dirs": ["infra/prod"]},
           "databases": {"prod_hosts": ["db.prod.acme.internal"], "prod_url_vars": ["PROD_DATABASE_URL"]},
           "deploy_commands": ["vercel --prod", "fly deploy"]}
-os.environ["BASH_GUARD_CONFIG"] = f"{MAIN}/bash-guard.json"
-with open(os.environ["BASH_GUARD_CONFIG"], "w") as _fh:
+os.environ["PROD_GUARD_CONFIG"] = f"{MAIN}/prod-guard.json"
+with open(os.environ["PROD_GUARD_CONFIG"], "w") as _fh:
     json.dump(CONFIG, _fh)
 KUBE_DEV, KUBE_PROD = f"{MAIN}/kube-dev.yaml", f"{MAIN}/kube-prod.yaml"
 for _path, _ctx in ((KUBE_DEV, "dev-cluster"), (KUBE_PROD, "prod-cluster")):
@@ -57,7 +59,7 @@ for _d in ("payments-service", "mobile_app"):
 P = "111111111111_AdministratorAccess"
 DEV = "222222222222_AdministratorAccess"
 
-TMP = tempfile.mkdtemp(prefix="bash-guard-test-")
+TMP = tempfile.mkdtemp(prefix="pguard-test-")
 os.makedirs(f"{TMP}/scripts")
 FIXTURES = {
     "read.sql": "select count(*) from users;\n",
@@ -418,7 +420,7 @@ CASES = [
     ("AWS_PROFILE=$(cat p.txt) aws dynamodb delete-item --table-name T --key k", MAIN, "ask"),
     (f"P={P}; AWS_PROFILE=$P aws dynamodb scan --table-name T", MAIN, "allow"),  # reads still pass
     ("AWS_PROFILE=$P aws s3 ls", MAIN, "allow"),
-    # --- what PROD means comes from config (bash-guard.json): AWS profile names, Kubernetes contexts, Terraform
+    # --- what PROD means comes from config (prod-guard.json): AWS profile names, Kubernetes contexts, Terraform
     # workspaces and directories, database hosts, deploy commands. Reads pass; writes ask. ---
     ("aws dynamodb delete-item --table-name T --key k --profile acme-prod", MAIN, "ask"),  # a PROD profile name
     ("AWS_PROFILE=acme-prod aws s3 ls", MAIN, "allow"),
@@ -554,7 +556,7 @@ CASES = [
 
 
 def load(path):
-    spec = importlib.util.spec_from_file_location("bash_guard_under_test", path)
+    spec = importlib.util.spec_from_file_location("prod_guard_under_test", path)
     assert spec and spec.loader, f"cannot load {path}"
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
@@ -628,7 +630,7 @@ def check_modes(guard):
         if (want and want not in buf.getvalue()) or (not want and buf.getvalue().strip()):
             failures += 1
             print(f"FAIL main() in {mode}: {buf.getvalue()!r}")
-    wrapper = os.path.join(HERE, "bash-guard.sh")  # and end to end through the real hook (not a mutant)
+    wrapper = os.path.join(HERE, "prod-guard.sh")  # and end to end through the real hook (not a mutant)
     for mode, want in (("auto", ""), ("bypassPermissions", '"deny"')):
         data = json.dumps({"tool_input": {"command": var}, "cwd": MAIN, "permission_mode": mode})
         r = subprocess.run(["bash", wrapper], input=data, capture_output=True, text=True, timeout=30)
@@ -639,7 +641,7 @@ def check_modes(guard):
 
 
 def check_config(guard, guard_path):
-    """bash-guard.json: lists union across files (a project can add PROD facts, never remove them); an unknown key, a
+    """prod-guard.json: lists union across files (a project can add PROD facts, never remove them); an unknown key, a
     wrong type or a file that doesn't parse is refused, and a broken config makes every command ask."""
     failures, count = 0, 0
 
@@ -659,10 +661,10 @@ def check_config(guard, guard_path):
             expect(False, f"accepted {bad!r}")
         except ValueError:
             expect(True, "")
-    expect(os.environ["BASH_GUARD_CONFIG"] in guard.load_config()["_files"], "BASH_GUARD_CONFIG is read")
+    expect(os.environ["PROD_GUARD_CONFIG"] in guard.load_config()["_files"], "PROD_GUARD_CONFIG is read")
     real = guard.CONFIG_ERROR
     try:
-        guard.CONFIG_ERROR = "bash-guard.json: Expecting value"
+        guard.CONFIG_ERROR = "prod-guard.json: Expecting value"
         decision, why = guard.decide("ls", MAIN, "auto")
         expect(decision == "ask" and "config error" in why, "a broken config asks")
     finally:
@@ -672,7 +674,7 @@ def check_config(guard, guard_path):
         fh.write("{ not json")
     data = json.dumps({"tool_input": {"command": "ls"}, "cwd": MAIN, "permission_mode": "auto"})
     r = subprocess.run([sys.executable, guard_path], input=data, capture_output=True, text=True, timeout=30,
-                       env={**os.environ, "BASH_GUARD_CONFIG": bad_path})
+                       env={**os.environ, "PROD_GUARD_CONFIG": bad_path})
     expect('"ask"' in r.stdout and "config error" in r.stdout, f"the hook with a broken file: {r.stdout or r.stderr!r}")
     return failures, count
 
@@ -733,27 +735,33 @@ def check_cli(guard_path):
     expect('"asked": 5' in r.stdout, f"replay --days reaches the older file: {r.stdout[:200]!r}")
     log = f"{TMP}/guard.log"
     data = json.dumps({"tool_input": {"command": "git push --force origin x"}, "cwd": API, "permission_mode": "auto"})
-    r = run(stdin=data, env={"BASH_GUARD_LOG_ONLY": "1", "BASH_GUARD_LOG": log})
+    r = run(stdin=data, env={"PROD_GUARD_LOG_ONLY": "1", "PROD_GUARD_LOG": log})
     lines = open(log).read().splitlines() if os.path.exists(log) else []
     expect(r.stdout.strip() == "" and len(lines) == 1 and json.loads(lines[0])["decision"] == "ask",
            f"log-only logs and never enforces: {r.stdout!r} {lines!r}")
-    r = run(stdin=data, env={"BASH_GUARD_LOG": log})
-    expect('"ask"' in r.stdout and len(open(log).read().splitlines()) == 2, "BASH_GUARD_LOG logs and still asks")
-    wrapper = os.path.join(HERE, "bash-guard.sh")  # the real fast path reads the config's words with jq
+    r = run(stdin=data, env={"PROD_GUARD_LOG": log})
+    expect('"ask"' in r.stdout and len(open(log).read().splitlines()) == 2, "PROD_GUARD_LOG logs and still asks")
+    wrapper = os.path.join(HERE, "prod-guard.sh")  # the real fast path reads the config's words with jq
     for cmd, want in (("kubectl delete pod x --context live-eks", '"ask"'), ("kubectl delete pod x --context dev", "")):
         data = json.dumps({"tool_input": {"command": cmd}, "cwd": MAIN, "permission_mode": "auto"})
         r = subprocess.run(["bash", wrapper], input=data, capture_output=True, text=True, timeout=30)
         expect((want in r.stdout) if want else not r.stdout.strip(), f"wrapper fast path on {cmd!r}: {r.stdout!r}")
+    legacy = {k: v for k, v in os.environ.items() if k != "PROD_GUARD_PROD_ACCOUNT"}
+    legacy["BASH_GUARD_PROD_ACCOUNT"] = "999999999999"  # the pre-1.0 name still selects PROD
+    r = subprocess.run([sys.executable, guard_path, "explain", "--cwd", MAIN, "--",
+                        "aws dynamodb delete-item --table-name T --key k --profile 999999999999_Admin"],
+                       capture_output=True, text=True, timeout=60, env=legacy)
+    expect(r.returncode == 1, f"BASH_GUARD_PROD_ACCOUNT still works: {r.stdout!r}")
     r = run("doctor")
     expect(r.returncode == 0 and "prod-cluster" in r.stdout and "live-eks" in r.stdout, f"doctor: {r.stdout[-300:]!r}")
-    r = run("doctor", env={"BASH_GUARD_CONFIG": f"{MAIN}/broken.json"})
+    r = run("doctor", env={"PROD_GUARD_CONFIG": f"{MAIN}/broken.json"})
     expect(r.returncode == 1 and "CONFIG ERROR" in r.stdout, f"doctor on a broken config: {r.stdout[-200:]!r}")
     return failures, count
 
 
 def check_wrapper():
     """The bash fast path must hand case variants (`sls deploy -s PROD`) to the Python guard, not skip them."""
-    wrapper = os.path.join(HERE, "bash-guard.sh")
+    wrapper = os.path.join(HERE, "prod-guard.sh")
     data = json.dumps({"tool_input": {"command": "sls deploy -s PROD"}, "cwd": API})
     r = subprocess.run(["bash", wrapper], input=data, capture_output=True, text=True, timeout=30)
     if '"ask"' in r.stdout:
@@ -763,7 +771,7 @@ def check_wrapper():
 
 
 def main():
-    guard_path = sys.argv[1] if len(sys.argv) > 1 else os.path.join(HERE, "bash_guard.py")
+    guard_path = sys.argv[1] if len(sys.argv) > 1 else os.path.join(HERE, "prod_guard.py")
     guard = load(guard_path)
     for name in PINNED:  # the test's own pinned scripts, the way TRUSTED_SCRIPTS pins real ones
         guard.TRUSTED_SCRIPTS[hashlib.sha256(FIXTURES[name].encode()).hexdigest()] = f"test fixture {name}"

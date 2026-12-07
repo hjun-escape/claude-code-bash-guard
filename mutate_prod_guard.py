@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""Mutation-test bash_guard.py: each mutant removes or bends one rule; the table tests must fail for every one.
-A SURVIVED mutant means that rule has no test protecting it. Run: python3 mutate_bash_guard.py"""
+"""Mutation-test prod_guard.py: each mutant removes or bends one rule; the table tests must fail for every one.
+A SURVIVED mutant means that rule has no test protecting it. Run: python3 mutate_prod_guard.py"""
 import pathlib
 import subprocess
 import sys
 import tempfile
 
 HOOKS = pathlib.Path(__file__).resolve().parent
-src = (HOOKS / "bash_guard.py").read_text()
+src = (HOOKS / "prod_guard.py").read_text()
 mutants = {
     "aws non-read ops allowed": ('    ask.append(f"`aws {service} {op}` against the PROD account")', "    pass"),
     "Bash write guard removed": ("def check_writes(targets, raw, deny):\n", "def check_writes(targets, raw, deny):\n    return\n"),
@@ -41,7 +41,7 @@ mutants = {
     "every-merge gate removed": ('        elif state != "CLEAN" or not base or (target, base) in PROD_ON_MERGE:', "        elif False:"),
     "red merges pass": ('elif state != "CLEAN" or not base', 'elif not base'),
     "unknown base passes": ('state != "CLEAN" or not base or (target', 'state != "CLEAN" or (target'),
-    "a BASH_GUARD_PROD_ON_MERGE base passes": (' or (target, base) in PROD_ON_MERGE:', ':'),
+    "a PROD_GUARD_PROD_ON_MERGE base passes": (' or (target, base) in PROD_ON_MERGE:', ':'),
     "lease to a shared branch passes": ("        force = hard or (lease and any(", "        force = hard or (False and any("),
     "lease to any branch asks": ("(lease and any(not b or b in SHARED_BRANCHES for b in branches))", "lease"),
     "lease with no branch passes": ("any(not b or b in SHARED_BRANCHES for b in branches)", "any(b in SHARED_BRANCHES for b in branches)"),
@@ -159,7 +159,7 @@ mutants = {
     "database writes pass": ("    elif any(writes.search(c) for c in code):", "    elif False:"),
     "deploy commands ignored": ('            ask.append(f"`{spec}` is a configured PROD deploy")', "            pass"),
     "config lists replaced, not unioned": ("cfg[key] = list(dict.fromkeys(cfg.get(key, []) + [str(x) for x in value]))", "cfg[key] = [str(x) for x in value]"),
-    "unknown config keys accepted": ('            raise ValueError(f"bash-guard {where}: unknown key or wrong type: {key}")', "            pass"),
+    "unknown config keys accepted": ('            raise ValueError(f"prod-guard {where}: unknown key or wrong type: {key}")', "            pass"),
     "unknown config subkeys accepted": ("                if sub not in CONFIG_KEYS[key] or not isinstance(items, list):", "                if False:"),
     "broken config ignored": ("    if CONFIG_ERROR:  # a broken config", "    if False:  # a broken config"),
     # command line and log-only mode (v1)
@@ -173,14 +173,15 @@ mutants = {
     "redaction off": ("def redact(cmd, width=160):\n", "def redact(cmd, width=160):\n    return cmd\n"),
     "config words don't reach the guard": ("    words += strings(CONFIG)\n", "    words += []\n"),
     "doctor ignores a config error": ("    if CONFIG_ERROR:\n        ok = False", "    if False:\n        ok = False"),
+    "pre-1.0 BASH_GUARD_ names ignored": (' or os.environ.get("BASH_GUARD_" + name)', ""),
 }
-scratch = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="bash-guard-mutants-"))
+scratch = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="pguard-mutants-"))
 survivors = 0
 for name, (old, new) in mutants.items():
     assert src.count(old) == 1, f"mutation anchor not unique/found: {name}"
-    p = scratch / "mutant_bash_guard.py"
+    p = scratch / "mutant_prod_guard.py"
     p.write_text(src.replace(old, new))
-    r = subprocess.run([sys.executable, str(HOOKS / "test_bash_guard.py"), str(p)], capture_output=True, text=True)
+    r = subprocess.run([sys.executable, str(HOOKS / "test_prod_guard.py"), str(p)], capture_output=True, text=True)
     killed = r.returncode != 0
     survivors += not killed
     last = (r.stdout.strip().splitlines() or [f"crashed: {(r.stderr.strip().splitlines() or ['?'])[-1]}"])[-1]

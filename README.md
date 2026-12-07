@@ -1,17 +1,17 @@
-# bash-guard for Claude Code
+# prod-guard for Claude Code
 
-[![tests](https://github.com/hjun-escape/claude-code-bash-guard/actions/workflows/test.yml/badge.svg)](https://github.com/hjun-escape/claude-code-bash-guard/actions/workflows/test.yml)
+[![tests](https://github.com/hjun-escape/prod-guard/actions/workflows/test.yml/badge.svg)](https://github.com/hjun-escape/prod-guard/actions/workflows/test.yml)
 
 **Let your agent read production. Ask before it changes it.**
 
 A `PreToolUse` hook for [Claude Code](https://code.claude.com/docs) that parses every Bash command an agent runs and asks you before it changes production or rewrites shared history: AWS writes, `kubectl delete`, `terraform apply`, `DELETE FROM`, deploys, releases, force pushes. Reads pass, so the agent can still investigate prod freely.
 
 ```
-$ python3 bash_guard.py explain -- kubectl delete pod web-1 --context prod-eks
+$ python3 prod_guard.py explain -- kubectl delete pod web-1 --context prod-eks
 decision: ASK (you get a prompt)
   - `kubectl delete` against the PROD context prod-eks
 
-$ python3 bash_guard.py explain -- kubectl logs web-1 --context prod-eks
+$ python3 prod_guard.py explain -- kubectl logs web-1 --context prod-eks
 decision: none. Nothing PROD or shared-history the guard knows of; Claude Code decides (its classifier).
 ```
 
@@ -24,7 +24,7 @@ I built it for the AWS backend I run as a solo engineer, where Claude Code agent
 | Permission deny rules (`Bash(aws * --profile prod*)`) | by pattern | no: all or nothing | no | yes |
 | Auto mode's classifier | no | yes | yes (it's a model) | no |
 | Keyword hooks (`rm -rf`, `DROP TABLE`, `--force`) | no | no | no | yes |
-| **bash-guard** | **yes (config)** | **yes** | **yes (parses the shell)** | **yes** |
+| **prod-guard** | **yes (config)** | **yes** | **yes (parses the shell)** | **yes** |
 
 It's meant to sit next to auto mode, not replace it: the guard decides the facts only you know (which account, cluster, workspace or database is prod, that a release ships), and leaves what it can't read to the classifier. See [With auto mode](#with-auto-mode).
 
@@ -33,12 +33,12 @@ It's meant to sit next to auto mode, not replace it: the guard decides the facts
 1. Install the plugin (Claude Code 2.1.275 or later):
 
    ```
-   /plugin install bash-guard --marketplace hjun-escape/claude-code-bash-guard
+   /plugin install prod-guard --marketplace hjun-escape/prod-guard
    ```
 
-   On older versions: `/plugin marketplace add hjun-escape/claude-code-bash-guard`, then `/plugin install bash-guard@bash-guard`.
+   On older versions: `/plugin marketplace add hjun-escape/prod-guard`, then `/plugin install prod-guard@prod-guard`.
 
-2. Tell it what prod is, in `.claude/bash-guard.json` (per project) or `~/.claude/bash-guard.json` (everywhere). Every section is optional; [bash-guard.example.json](bash-guard.example.json) has them all:
+2. Tell it what prod is, in `.claude/prod-guard.json` (per project) or `~/.claude/prod-guard.json` (everywhere). Every section is optional; [prod-guard.example.json](prod-guard.example.json) has them all:
 
    ```json
    {
@@ -54,11 +54,11 @@ It's meant to sit next to auto mode, not replace it: the guard decides the facts
 3. Check it, and see what it would have done on your last two weeks of sessions before it ever stops anything:
 
    ```
-   /bash-guard:doctor
-   /bash-guard:replay --days 14
+   /prod-guard:doctor
+   /prod-guard:replay --days 14
    ```
 
-Want to watch it for a while first? Set `BASH_GUARD_LOG_ONLY=1`: it never asks or blocks, and logs what it would have done to `~/.claude/bash-guard.log`.
+Want to watch it for a while first? Set `PROD_GUARD_LOG_ONLY=1`: it never asks or blocks, and logs what it would have done to `~/.claude/prod-guard.log`.
 
 ## What it decides
 
@@ -81,13 +81,13 @@ With permissions bypassed, in `dontAsk`, or with no mode, nothing else checks, s
 
 | Slash command | Command line | What it does |
 |---|---|---|
-| `/bash-guard:explain <command>` | `python3 bash_guard.py explain [--mode M] -- <command>` | What the guard decides for one command, and why. Exit status 0 none, 1 ask, 2 block |
-| `/bash-guard:replay [--days N]` | `python3 bash_guard.py replay [--days N] [--mode M] [--json] [--online]` | Runs every Bash command from your Claude Code transcripts (`~/.claude/projects`) through the guard and counts what it would have asked or blocked, by reason, with redacted examples. Local only. `--online` looks up each PR's merge state |
-| `/bash-guard:doctor` | `python3 bash_guard.py doctor` | The config files it loaded, the PROD facts, the current kube context and terraform workspace, and missing tools |
+| `/prod-guard:explain <command>` | `python3 prod_guard.py explain [--mode M] -- <command>` | What the guard decides for one command, and why. Exit status 0 none, 1 ask, 2 block |
+| `/prod-guard:replay [--days N]` | `python3 prod_guard.py replay [--days N] [--mode M] [--json] [--online]` | Runs every Bash command from your Claude Code transcripts (`~/.claude/projects`) through the guard and counts what it would have asked or blocked, by reason, with redacted examples. Local only. `--online` looks up each PR's merge state |
+| `/prod-guard:doctor` | `python3 prod_guard.py doctor` | The config files it loaded, the PROD facts, the current kube context and terraform workspace, and missing tools |
 
 ## Configuration
 
-`bash-guard.json` is read from `~/.claude/`, the project's `.claude/` and the path in `BASH_GUARD_CONFIG`; lists are combined, so a project file can add PROD facts but never remove them. An unknown key or a file that doesn't parse makes every command ask until it's fixed (a typo must not quietly switch a check off). [bash-guard.schema.json](bash-guard.schema.json) gives editors completion.
+`prod-guard.json` is read from `~/.claude/`, the project's `.claude/` and the path in `PROD_GUARD_CONFIG`; lists are combined, so a project file can add PROD facts but never remove them. An unknown key or a file that doesn't parse makes every command ask until it's fixed (a typo must not quietly switch a check off). [prod-guard.schema.json](prod-guard.schema.json) gives editors completion.
 
 | Key | Meaning |
 |---|---|
@@ -101,11 +101,11 @@ With permissions bypassed, in `dontAsk`, or with no mode, nothing else checks, s
 | `prod_on_merge` | Other `repo:branch` pairs whose merges ship to users (a site published from `main`) |
 | `trusted_scripts` | SHA-256s of scripts you've read whose variable-named commands may pass |
 
-The older environment variables still work and add to the file: `BASH_GUARD_PROD_ACCOUNT`, `BASH_GUARD_PROTECTED_REPO`, `BASH_GUARD_PROD_ON_MERGE`, `BASH_GUARD_TRUSTED_SCRIPTS` (comma-separated). `BASH_GUARD_LOG=path` logs every ask and block; `BASH_GUARD_LOG_ONLY=1` logs without enforcing.
+The older environment variables still work and add to the file: `PROD_GUARD_PROD_ACCOUNT`, `PROD_GUARD_PROTECTED_REPO`, `PROD_GUARD_PROD_ON_MERGE`, `PROD_GUARD_TRUSTED_SCRIPTS` (comma-separated). `PROD_GUARD_LOG=path` logs every ask and block; `PROD_GUARD_LOG_ONLY=1` logs without enforcing.
 
 ## Manual install
 
-Copy `bash-guard.sh` and `bash_guard.py` into your project's `.claude/hooks/` and register the hook in `.claude/settings.json`:
+Copy `prod-guard.sh` and `prod_guard.py` into your project's `.claude/hooks/` and register the hook in `.claude/settings.json`:
 
 ```json
 {
@@ -114,7 +114,7 @@ Copy `bash-guard.sh` and `bash_guard.py` into your project's `.claude/hooks/` an
       {
         "matcher": "Bash",
         "hooks": [
-          { "type": "command", "command": "bash \"$CLAUDE_PROJECT_DIR\"/.claude/hooks/bash-guard.sh", "timeout": 30 }
+          { "type": "command", "command": "bash \"$CLAUDE_PROJECT_DIR\"/.claude/hooks/prod-guard.sh", "timeout": 30 }
         ]
       }
     ]
@@ -122,13 +122,13 @@ Copy `bash-guard.sh` and `bash_guard.py` into your project's `.claude/hooks/` an
 }
 ```
 
-Requires Python 3.10+, `jq` and, for merge states, the GitHub CLI. `bash-guard.sh` is a fast path: Python only starts when the command mentions a trigger word or a name from your config, so an ordinary command costs about 4 ms (about 12 ms with a config file, which `jq` reads). If the guard itself crashes on a candidate command, it asks rather than silently allowing.
+Requires Python 3.10+, `jq` and, for merge states, the GitHub CLI. `prod-guard.sh` is a fast path: Python only starts when the command mentions a trigger word or a name from your config, so an ordinary command costs about 4 ms (about 12 ms with a config file, which `jq` reads). If the guard itself crashes on a candidate command, it asks rather than silently allowing.
 
 ## Tested like production code
 
 ```bash
-python3 test_bash_guard.py      # 450 cases
-python3 mutate_bash_guard.py    # 160 mutants, all killed
+python3 test_prod_guard.py      # 451 cases
+python3 mutate_prod_guard.py    # 161 mutants, all killed
 ```
 
 The table cases are mostly replays of real commands the guard once got wrong in either direction. Each mutant removes or bends one rule ("kube contexts ignored", "invisible statements pass", "wrapper option values read as the command"…), and the tests must fail for every one: a mutant that survives is a rule with no test protecting it. CI runs both on Ubuntu and macOS (bash 3.2) with Python 3.10 and 3.14. [DESIGN.md](DESIGN.md) covers how it parses the shell and the nine review rounds that shaped it.

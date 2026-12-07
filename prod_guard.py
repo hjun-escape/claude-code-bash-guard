@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""PreToolUse(Bash) guard for Claude Code. Called by bash-guard.sh; tests: test_bash_guard.py.
+"""PreToolUse(Bash) guard for Claude Code. Called by prod-guard.sh; tests: test_prod_guard.py.
 
 Prints a hook decision as JSON on stdout (no output = no opinion):
   deny  Bash writes to files that Edit/Write guards would protect (secrets, lock files, a serverless-appsync
@@ -14,11 +14,11 @@ can't parse) it leaves to Claude Code's own permission check when the hook input
 default, acceptEdits or plan (in auto mode a classifier model judges it); with permissions bypassed, in dontAsk or
 with no mode it blocks with a rewrite hint or asks, since nothing else checks.
 
-Configuration (environment): BASH_GUARD_PROD_ACCOUNT  the 12-digit prod AWS account id your profiles contain;
-BASH_GUARD_PROTECTED_REPO  a repo whose `main` deploys to prod (pushes and merges into it always ask);
-BASH_GUARD_PROD_ON_MERGE  other repo:branch pairs whose merges ship to users (comma-separated);
-BASH_GUARD_TRUSTED_SCRIPTS  SHA-256s of scripts you've read whose variable-named commands may pass (comma-separated);
-BASH_GUARD_OFFLINE=1  never call `gh` (used by the tests).
+Configuration (environment): PROD_GUARD_PROD_ACCOUNT  the 12-digit prod AWS account id your profiles contain;
+PROD_GUARD_PROTECTED_REPO  a repo whose `main` deploys to prod (pushes and merges into it always ask);
+PROD_GUARD_PROD_ON_MERGE  other repo:branch pairs whose merges ship to users (comma-separated);
+PROD_GUARD_TRUSTED_SCRIPTS  SHA-256s of scripts you've read whose variable-named commands may pass (comma-separated);
+PROD_GUARD_OFFLINE=1  never call `gh` (used by the tests). Each also answers to its pre-1.0 name, BASH_GUARD_*.
 
 Prod READS (describe/get/list/query/scan/logs...) are deliberately not gated.
 A segment is "prod" when its own command line or environment selects prod credentials (AWS_PROFILE, --profile /
@@ -49,42 +49,49 @@ import sys
 import time
 
 # --- What PROD means for your project --------------------------------------------------------------------------------
-# Merged from ~/.claude/bash-guard.json, the project's .claude/bash-guard.json ($CLAUDE_PROJECT_DIR), the file named by
-# BASH_GUARD_CONFIG, and the BASH_GUARD_* variables. Lists are unioned, so a project file can add PROD facts but never
+# Merged from ~/.claude/prod-guard.json, the project's .claude/prod-guard.json ($CLAUDE_PROJECT_DIR), the file named by
+# PROD_GUARD_CONFIG, and the PROD_GUARD_* variables. Lists are unioned, so a project file can add PROD facts but never
 # remove them. A file that doesn't parse, or an unknown key (a typo would silently disable a check), raises, and
-# bash-guard.sh asks on a crash. `bash_guard.py doctor` shows what was loaded.
+# prod-guard.sh asks on a crash. `prod_guard.py doctor` shows what was loaded.
 CONFIG_KEYS = {"aws": {"prod_accounts", "prod_profiles"}, "kubernetes": {"prod_contexts"},
                "terraform": {"prod_workspaces", "prod_dirs"}, "databases": {"prod_hosts", "prod_url_vars"},
                None: {"protected_repos", "prod_on_merge", "trusted_scripts", "deploy_commands"}}
-ENV_LISTS = {("aws", "prod_accounts"): "BASH_GUARD_PROD_ACCOUNT", (None, "protected_repos"): "BASH_GUARD_PROTECTED_REPO",
-             (None, "prod_on_merge"): "BASH_GUARD_PROD_ON_MERGE", (None, "trusted_scripts"): "BASH_GUARD_TRUSTED_SCRIPTS"}
+ENV_LISTS = {("aws", "prod_accounts"): "PROD_ACCOUNT", (None, "protected_repos"): "PROTECTED_REPO",
+             (None, "prod_on_merge"): "PROD_ON_MERGE", (None, "trusted_scripts"): "TRUSTED_SCRIPTS"}  # PROD_GUARD_<name>
+
+
+def setting(name, default=None):
+    """PROD_GUARD_<name>, or its pre-1.0 name BASH_GUARD_<name>."""
+    return os.environ.get("PROD_GUARD_" + name) or os.environ.get("BASH_GUARD_" + name) or default
+
+
 PROD_SENTINEL = "<prod>"  # a profile the guard knows is PROD without knowing its name (a sourced env file, PROD keys)
 NEVER = re.compile(r"(?!)")
 
 
 def config_paths():
-    paths = [os.path.join(os.path.expanduser("~"), ".claude", "bash-guard.json")]
+    paths = [os.path.join(os.path.expanduser("~"), ".claude", "prod-guard.json")]
     if os.environ.get("CLAUDE_PROJECT_DIR"):
-        paths.append(os.path.join(os.environ["CLAUDE_PROJECT_DIR"], ".claude", "bash-guard.json"))
-    if os.environ.get("BASH_GUARD_CONFIG"):
-        paths.append(os.environ["BASH_GUARD_CONFIG"])
+        paths.append(os.path.join(os.environ["CLAUDE_PROJECT_DIR"], ".claude", "prod-guard.json"))
+    if setting("CONFIG"):
+        paths.append(setting("CONFIG"))
     return paths
 
 
 def merge_config(cfg, extra, where="config"):
     if not isinstance(extra, dict):
-        raise ValueError(f"bash-guard {where}: expected a JSON object")
+        raise ValueError(f"prod-guard {where}: expected a JSON object")
     for key, value in extra.items():
         if isinstance(value, dict) and key in CONFIG_KEYS:
             for sub, items in value.items():
                 if sub not in CONFIG_KEYS[key] or not isinstance(items, list):
-                    raise ValueError(f"bash-guard {where}: unknown key or non-list value {key}.{sub}")
+                    raise ValueError(f"prod-guard {where}: unknown key or non-list value {key}.{sub}")
                 bucket = cfg.setdefault(key, {})
                 bucket[sub] = list(dict.fromkeys(bucket.get(sub, []) + [str(x) for x in items]))
         elif key in CONFIG_KEYS[None] and isinstance(value, list):
             cfg[key] = list(dict.fromkeys(cfg.get(key, []) + [str(x) for x in value]))
         elif key != "$schema":
-            raise ValueError(f"bash-guard {where}: unknown key or wrong type: {key}")
+            raise ValueError(f"prod-guard {where}: unknown key or wrong type: {key}")
     return cfg
 
 
@@ -96,9 +103,9 @@ def load_config():
                 merge_config(cfg, json.load(fh), path)
             found.append(path)
     for (section, key), var in ENV_LISTS.items():
-        values = [v.strip() for v in os.environ.get(var, "").split(",") if v.strip()]
+        values = [v.strip() for v in (setting(var) or "").split(",") if v.strip()]
         if values:
-            merge_config(cfg, {section: {key: values}} if section else {key: values}, var)
+            merge_config(cfg, {section: {key: values}} if section else {key: values}, "PROD_GUARD_" + var)
     cfg["_files"] = found
     return cfg
 
@@ -131,7 +138,7 @@ WRITE_CODE = re.compile(
 # Branches others build on or deploy from: a --force-with-lease to one still asks (a lease protects only the pusher's
 # view of the branch); to any other branch it is a routine rebase push and passes.
 SHARED_BRANCHES = {"main", "master", "dev", "develop", "staging", "production", "prod", "release", "gh-pages"}
-OFFLINE = os.environ.get("BASH_GUARD_OFFLINE") == "1"  # tests: never call gh
+OFFLINE = setting("OFFLINE") == "1"  # tests: never call gh
 
 AWS_READ_OP = re.compile(
     r"^(describe|get|list|lookup|search|filter|batch-get|head|query|scan|tail|wait|ls|validate|simulate"
@@ -904,7 +911,7 @@ EXPORT_CREDENTIALS = re.compile(
 PROD_KEYS_MARKER = "__PROD_KEYS__"
 # Scripts on disk whose unseen commands were read and run nothing but a sibling script, pinned by the SHA-256 of
 # their exact bytes, so a new version asks again until someone reads it and pins it (`shasum -a 256 <file>`). The
-# superpowers plugin runs `"${BASH:-bash}" "$here/sdd-…"`; add your own with BASH_GUARD_TRUSTED_SCRIPTS. A rule that read $BASH as bash
+# superpowers plugin runs `"${BASH:-bash}" "$here/sdd-…"`; add your own with PROD_GUARD_TRUSTED_SCRIPTS. A rule that read $BASH as bash
 # was dropped in review: a script can assign BASH after bash starts (`BASH=/usr/bin/git; "$BASH" push`).
 TRUSTED_SCRIPTS = {
     "aed7c6e09fc660417d28898ed975e84651cb9f18f4675141cd475edfb7037f3d":
@@ -1421,7 +1428,7 @@ def leave_to_claude_code(reasons, cmd):
 def decide_reasons(cmd, cwd, mode=None):
     """(decision, [reasons]) for one command in one permission mode; (None, []) leaves it to Claude Code."""
     if CONFIG_ERROR:  # a broken config must not quietly drop its PROD facts
-        return "ask", [f"bash-guard config error, so PROD can't be checked: {CONFIG_ERROR}"]
+        return "ask", [f"prod-guard config error, so PROD can't be checked: {CONFIG_ERROR}"]
     deny, ask = analyze(cmd, cwd)
     if mode in DEFER_MODES:
         deny, ask = leave_to_claude_code(deny, cmd), leave_to_claude_code(ask, cmd)
@@ -1442,11 +1449,11 @@ def decide(cmd, cwd, mode=None):
     return None, None
 
 
-DEFAULT_LOG = os.path.join(os.path.expanduser("~"), ".claude", "bash-guard.log")
+DEFAULT_LOG = os.path.join(os.path.expanduser("~"), ".claude", "prod-guard.log")
 
 
 def log_decision(path, cmd, cwd, mode, decision, reason):
-    """One JSON line per ask or block, for BASH_GUARD_LOG / log-only mode. Local only."""
+    """One JSON line per ask or block, for PROD_GUARD_LOG / log-only mode. Local only."""
     entry = {"ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "decision": decision, "reason": reason, "mode": mode,
              "cwd": cwd, "command": cmd[:2000]}
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
@@ -1462,9 +1469,9 @@ def main(argv=None):
     cmd = (data.get("tool_input") or {}).get("command") or ""
     cwd, mode = data.get("cwd") or os.getcwd(), data.get("permission_mode")
     decision, reason = decide(cmd, cwd, mode)
-    # BASH_GUARD_LOG_ONLY=1: try the guard without it ever blocking or asking; what it would have done is logged
-    log_only = os.environ.get("BASH_GUARD_LOG_ONLY") == "1"
-    log = os.environ.get("BASH_GUARD_LOG") or (DEFAULT_LOG if log_only else None)
+    # PROD_GUARD_LOG_ONLY=1: try the guard without it ever blocking or asking; what it would have done is logged
+    log_only = setting("LOG_ONLY") == "1"
+    log = setting("LOG") or (DEFAULT_LOG if log_only else None)
     if decision and log:
         try:
             log_decision(log, cmd, cwd, mode, decision, reason)
@@ -1482,13 +1489,13 @@ PROVIDER_PROGRAMS = {"kubernetes": ["kubectl", "helm", "oc "], "terraform": ["te
 
 
 def fast_path_words():
-    """The words bash-guard.sh lets through to Python: the ones on its `case` line (read from the script, so the two
+    """The words prod-guard.sh lets through to Python: the ones on its `case` line (read from the script, so the two
     can't drift apart) and the config's, the way the script derives them."""
-    m = re.search(r'case "\$in" in\n\s*(.+?)\) hit=1 ;;', read_small(os.path.join(HERE, "bash-guard.sh")) or "")
+    m = re.search(r'case "\$in" in\n\s*(.+?)\) hit=1 ;;', read_small(os.path.join(HERE, "prod-guard.sh")) or "")
     words = []
     for pattern in (m.group(1).split("|") if m else []):
         w = pattern.strip().strip("*").strip('"')
-        words.append(os.environ.get("BASH_GUARD_PROD_ACCOUNT", "111111111111") if w == "$acct" else w)
+        words.append(setting("PROD_ACCOUNT", "111111111111") if w == "$acct" else w)
 
     def strings(node):
         if isinstance(node, dict):
@@ -1525,7 +1532,7 @@ def explain_lines(cmd, cwd, mode):
 
 
 def cli(argv):
-    parser = argparse.ArgumentParser(prog="bash_guard.py", description="bash-guard: what it decides, and why.")
+    parser = argparse.ArgumentParser(prog="prod_guard.py", description="prod-guard: what it decides, and why.")
     sub = parser.add_subparsers(dest="command", required=True)
     ex = sub.add_parser("explain", help="what the guard decides for one command (exit 0 none, 1 ask, 2 block)")
     ex.add_argument("--cwd", default=os.getcwd())
@@ -1620,7 +1627,7 @@ def replay(a):
 
 def doctor():
     ok = True
-    print("bash-guard doctor")
+    print("prod-guard doctor")
     for path in config_paths():
         print(f"  config {'loaded ' if path in CONFIG.get('_files', []) else 'absent '} {path}")
     if CONFIG_ERROR:
@@ -1647,7 +1654,7 @@ def doctor():
         found = shutil.which(tool)
         ok = ok and (bool(found) or tool != "jq")
         print(f"  {tool:28} {found or 'MISSING'} ({why})")
-    print(f"  {'hook script':28} {'ok' if os.path.isfile(os.path.join(HERE, 'bash-guard.sh')) else 'MISSING'}")
+    print(f"  {'hook script':28} {'ok' if os.path.isfile(os.path.join(HERE, 'prod-guard.sh')) else 'MISSING'}")
     return 0 if ok else 1
 
 

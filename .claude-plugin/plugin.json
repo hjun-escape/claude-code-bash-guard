@@ -1,10 +1,10 @@
 {
-  "name": "bash-guard",
+  "name": "prod-guard",
   "version": "1.0.0",
   "description": "Let your agent read production; ask before it changes it. A PreToolUse hook that parses each Bash command and asks before PROD writes, deploys, releases and shared-history changes.",
   "author": { "name": "hjun-escape", "url": "https://github.com/hjun-escape" },
-  "homepage": "https://github.com/hjun-escape/claude-code-bash-guard",
-  "repository": "https://github.com/hjun-escape/claude-code-bash-guard",
+  "homepage": "https://github.com/hjun-escape/prod-guard",
+  "repository": "https://github.com/hjun-escape/prod-guard",
   "license": "MIT",
   "keywords": ["hooks", "safety", "production", "aws", "kubernetes", "terraform", "bash"]
 }

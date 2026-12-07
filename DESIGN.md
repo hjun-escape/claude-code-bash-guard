@@ -1,4 +1,4 @@
-# How bash-guard works
+# How prod-guard works
 
 The guard is one Python file with no dependencies, called by a bash fast path. It reads a command line the way the
 shell does, splits it into the commands that will actually run (including those inside substitutions, nested shells,
@@ -73,16 +73,16 @@ value hid the real command (`timeout -s KILL 60 git push --force …`), four `$(
 while the guard read text, and a profile or stage held in a variable that counted as non-PROD. Each new rule then went
 through its own adversarial pass, which found and closed more: `$BASH` reassigned inside `bash -c`, the
 export-credentials idiom inside quotes or followed by more words (which `eval` runs), a function reached through
-`"$@"`, `eval` or `export -f`, a custom `IFS`, and `$0`. The same replay is now `bash_guard.py replay`.
+`"$@"`, `eval` or `export -f`, a custom `IFS`, and `$0`. The same replay is now `prod_guard.py replay`.
 
 ## Tests
 
-`test_bash_guard.py` builds a throwaway workspace (two git repos, `acme/api` and `acme/web_app`, a fake kubeconfig,
+`test_prod_guard.py` builds a throwaway workspace (two git repos, `acme/api` and `acme/web_app`, a fake kubeconfig,
 Terraform folders and fixture scripts) under a temporary `HOME`, so a developer's real config, kube contexts and git
-settings never leak in, and runs with `BASH_GUARD_OFFLINE=1`, so it never calls GitHub. Besides the table cases it
+settings never leak in, and runs with `PROD_GUARD_OFFLINE=1`, so it never calls GitHub. Besides the table cases it
 checks merge states against a stubbed lookup, each permission mode (including `main()` reading the hook input and the
-real `bash-guard.sh` end to end), the config loader, and the command line (`explain`, `replay` over a fake transcripts
+real `prod-guard.sh` end to end), the config loader, and the command line (`explain`, `replay` over a fake transcripts
 folder, `doctor`, log-only mode).
 
-`mutate_bash_guard.py` applies one mutant at a time to a copy of the guard and runs the tests against it. Every mutant
+`mutate_prod_guard.py` applies one mutant at a time to a copy of the guard and runs the tests against it. Every mutant
 must be killed on a green baseline; a survivor is a rule no test protects.
