@@ -6,12 +6,18 @@ Prints a hook decision as JSON on stdout (no output = no opinion):
         stacks-map `force: true`), so `sed -i`, redirects and heredoc scripts can't route around those guards.
   ask   Actions that change PROD or rewrite shared history: non-read AWS calls and scripts against the prod
         account, prod `sls deploy|remove|rollback|invoke`, prod deploy scripts, `gh release
-        create|delete|edit|upload`, prod workflow dispatch/rerun, every `gh pr merge` (when GitHub enforces no
-        review or required check, the human's go is the review), pushes into the protected repo's main,
-        force/delete pushes, `--no-verify`.
+        create|delete|edit|upload`, prod workflow dispatch/rerun, a `gh pr merge` whose checks aren't all green or
+        whose base ships to users, pushes into the protected repo's main, force/delete pushes (a
+        `--force-with-lease` to a feature branch passes), `--no-verify`.
+It decides what it knows about the project. What it can't read (a program named by a variable or $(…), a line it
+can't parse) it leaves to Claude Code's own permission check when the hook input's permission_mode is auto,
+default, acceptEdits or plan (in auto mode a classifier model judges it); with permissions bypassed, in dontAsk or
+with no mode it blocks with a rewrite hint or asks, since nothing else checks.
 
 Configuration (environment): BASH_GUARD_PROD_ACCOUNT  the 12-digit prod AWS account id your profiles contain;
 BASH_GUARD_PROTECTED_REPO  a repo whose `main` deploys to prod (pushes and merges into it always ask);
+BASH_GUARD_PROD_ON_MERGE  other repo:branch pairs whose merges ship to users (comma-separated);
+BASH_GUARD_TRUSTED_SCRIPTS  SHA-256s of scripts you've read whose variable-named commands may pass (comma-separated);
 BASH_GUARD_OFFLINE=1  never call `gh` (used by the tests).
 
 Prod READS (describe/get/list/query/scan/logs...) are deliberately not gated.
@@ -22,13 +28,15 @@ bash…) whose code is visible (-c/-e, heredoc, a script written earlier in the 
 only code that touches AWS with a WRITE call is gated; prod-read code passes. Invisible code under prod
 credentials still asks. A bare mention of the account id (an ARN, a CDK account map, docs) is data, not use.
 Nested shells (`bash -c`, `bash -lc`, a heredoc'd or script-file shell) and `eval` are re-checked as command
-lines with the same rules, and one it can't see asks. Comments, backslash-newlines and `$'...'` strings are read
-the way bash reads them, and a command that can't be parsed asks.
+lines with the same rules. Comments, backslash-newlines and `$'...'` strings are read
+the way bash reads them.
 Lessons that shaped it: matching on any mention of the account id prompted on `mkdir` and CDK edits; scanning
 on-disk scripts that merely SUPPORT prod flagged `ruff`, `cmp` and `--stage dev` runs; continuation lines and
-`<(…)` were mis-parsed. A hook "ask" prompts even in auto mode and even when an allow rule like Bash(gh *)
-matches, because allow rules are resolved before the auto-mode classifier.
+`<(…)` were mis-parsed; blocking every command it couldn't read cost agents a retry each, which auto mode's classifier
+makes unnecessary. A hook "ask" prompts even in auto mode and even when an allow rule like Bash(gh *) matches.
 """
+import hashlib
+import itertools
 import json
 import os
 import re
@@ -60,6 +68,14 @@ WRITE_CODE = re.compile(
     r"[a-z-]*\b)[a-z]+-[a-z-]+|\baws\s+s3\s+(?:cp|mv|rm|sync|mb|rb)\b"
     r"|\brequests\.(?:post|put|patch|delete)\s*\(")
 WEB_REPO = os.environ.get("BASH_GUARD_PROTECTED_REPO", "web_app")  # main deploys to PROD
+# Other merges that ship to users by themselves, as repo:branch pairs (a public site published from main, say):
+# BASH_GUARD_PROD_ON_MERGE="site:main,docs:gh-pages"; a bare repo name means its main. A green merge (merge state CLEAN)
+# anywhere else passes, on the assumption that PROD ships by release (which asks); red, pending or unknown checks ask.
+PROD_ON_MERGE = {tuple(x.strip().split(":", 1)) if ":" in x else (x.strip(), "main")
+                 for x in os.environ.get("BASH_GUARD_PROD_ON_MERGE", "").split(",") if x.strip()}
+# Branches others build on or deploy from: a --force-with-lease to one still asks (a lease protects only the pusher's
+# view of the branch); to any other branch it is a routine rebase push and passes.
+SHARED_BRANCHES = {"main", "master", "dev", "develop", "staging", "production", "prod", "release", "gh-pages"}
 OFFLINE = os.environ.get("BASH_GUARD_OFFLINE") == "1"  # tests: never call gh
 
 AWS_READ_OP = re.compile(
@@ -70,6 +86,10 @@ AWS_FLAG_ONLY = {"--debug", "--no-verify-ssl", "--no-paginate", "--no-cli-pager"
                  "--no-cli-auto-prompt", "--cli-auto-prompt"}
 SLS_MUTATING = {"deploy", "remove", "rollback", "invoke"}
 PROD_STAGES = {"prod", "production"}
+# A profile or stage the guard can't read (`AWS_PROFILE=$P`, `--profile $P`, `--stage $S`) may be PROD: reads still pass,
+# writes and deploys ask. Before 2026-12-07 it counted as an explicit non-PROD choice, so
+# `P=<prod profile>; AWS_PROFILE=$P aws dynamodb delete-item …` and `S=prod; sls deploy --stage $S` passed unasked.
+UNREADABLE = re.compile(r"\$|__SUBST__|`")
 
 # Local-only tools: they can't reach AWS, whatever their arguments say.
 LOCAL_TOOLS = {"jq", "grep", "egrep", "fgrep", "rg", "head", "tail", "sort", "uniq", "wc", "awk", "cut", "tr",
@@ -78,12 +98,41 @@ LOCAL_TOOLS = {"jq", "grep", "egrep", "fgrep", "rg", "head", "tail", "sort", "un
                "dirname", "realpath", "which", "type", "open", "pbcopy", "mkdir", "touch", "cp", "mv", "rm",
                "rmdir", "ln", "chmod", "chown", "tar", "zip", "unzip", "gzip", "gunzip", "cmp", "ruff", "black",
                "isort", "mypy", "flake8", "pylint", "pyright", "eslint", "prettier", "tsc", "shellcheck", "curl", "wget", "http", "dig",
-               "nslookup", "host", "openssl", "nc", "ping"}
+               "nslookup", "host", "openssl", "nc", "ping", "bc", "dc", "expr", "seq", "xxd", "od", "hexdump",
+               "file", "du", "df", "ps", "pgrep", "lsof", "uname", "whoami", "id", "hostname", "rev", "fold", "fmt",
+               "iconv", "sha256sum", "sha1sum", "md5sum", "cksum", "zcat", "gzcat", "sips"}
 BUILTINS = {"cd", "pushd", "popd", "export", "set", "unset", "local", "read", "shift", "return", "exit",
             "break", "continue", "declare", "typeset", "trap", "umask", "readonly", "let", "wait"}
 SKIP_WORDS = {"do", "then", "else", "elif", "!", "time", "{", "if", "while", "until"}
 BENIGN_SEGMENT_START = {"for", "case", "select", "function", "done", "fi", "esac", "}", "in"}
-WRAPPERS = {"env", "sudo", "nohup", "exec", "timeout", "caffeinate", "command", "builtin", "xargs"}
+WRAPPERS = {"env", "sudo", "doas", "nohup", "exec", "timeout", "caffeinate", "command", "builtin", "xargs", "nice",
+            "ionice", "stdbuf", "arch", "time", "flock", "chronic", "unbuffer"}
+# A wrapper's options that take a separate value (`timeout -s KILL 60 cmd`, `xargs -n 1 cmd`, `env -u NAME cmd`) are
+# skipped WITH the value: read as the command, the value hid the real one (before 2026-12-07 every such form let
+# `git push --force` through, and `env -u AWS_PROFILE node …` asked as a program named AWS_PROFILE). Only options that
+# always take a separate value are listed: an unlisted one makes the guard read too much as the command, never too little.
+WRAPPER_VALUE_OPTS = {
+    "env": {"-u", "--unset", "-C", "--chdir", "-P", "-a", "--argv0", "-L", "-U"},
+    "sudo": {"-u", "--user", "-g", "--group", "-C", "--close-from", "-D", "--chdir", "-h", "--host", "-p", "--prompt",
+             "-r", "--role", "-t", "--type", "-T", "--command-timeout", "-U", "--other-user"},
+    "doas": {"-u", "-C"},
+    "timeout": {"-s", "--signal", "-k", "--kill-after"},
+    "exec": {"-a"},
+    "caffeinate": {"-t", "-w"},
+    "xargs": {"-I", "-J", "-L", "-n", "-P", "-s", "-E", "-d", "-a", "-R", "-S", "--max-args", "--max-procs",
+              "--delimiter", "--arg-file", "--eof", "--replace", "--max-lines", "--max-chars", "--process-slot-var"},
+    "nice": {"-n", "--adjustment"},
+    "ionice": {"-c", "--class", "-n", "--classdata", "-p", "--pid", "-P", "--pgid", "-u", "--uid"},
+    "stdbuf": {"-i", "--input", "-o", "--output", "-e", "--error"},
+    "arch": {"-arch", "-d", "-e"},
+    "time": {"-o", "--output", "-f", "--format"},
+    "flock": {"-w", "--wait", "--timeout", "-E", "--conflict-exit-code"},
+}
+WRAPPER_POSITIONALS = {"timeout": 1, "flock": 1}  # the duration; the lock file
+# Options whose value is a whole command line (`env -S 'git push …'`, `flock f -c '…'`) and programs that run their
+# arguments as one (`watch '…'`): the guard can't see a program name in them, so the command is unseen.
+WRAPPER_STRING_OPTS = {"env": {"-S", "--split-string"}, "flock": {"-c", "--command"}}
+STRING_RUNNERS = {"watch"}
 RUNNERS = {"npx", "pnpx", "bunx", "uvx"}
 
 SECRET_FILE = re.compile(r"(\.env\.(development|local|secret)$|key\.properties$|\.(pem|p12|keystore|jks)$|/certs/)")
@@ -99,11 +148,15 @@ GH_VALUE_OPTS = {"-R", "--repo", "-X", "--method", "-H", "--header", "-q", "--jq
                  "--notes-file", "--target", "--discussion-category"}
 
 
+HEREDOC_SEQ = itertools.count()  # numbers every body once per process, so a function body still finds its own in
+                                 # a nested check (functions travel into eval, forwarded commands and nested shells)
+
+
 def strip_heredocs(cmd):
     """Split heredoc bodies out (their quotes/apostrophes would break tokenizing). Each body is replaced by a
     `__HEREDOC_<n>__` word on its opening line, so the segment that consumes it stays attributable.
-    Returns (text, bodies)."""
-    out, pending, bodies = [], [], []
+    Returns (text, {n: body})."""
+    out, pending, bodies = [], [], {}
     for line in cmd.split("\n"):
         if pending:
             if line.strip() == pending[0][0]:
@@ -115,13 +168,106 @@ def strip_heredocs(cmd):
         for m in HEREDOC.finditer(line):
             if m.start() > 0 and line[m.start() - 1] == "<":  # <<< here-string, not a heredoc
                 continue
-            pending.append((m.group(2), len(bodies)))
-            marks.append((m.end(), len(bodies)))
-            bodies.append([])
+            n = next(HEREDOC_SEQ)
+            pending.append((m.group(2), n))
+            marks.append((m.end(), n))
+            bodies[n] = []
         for end, n in reversed(marks):
             line = f"{line[:end]} __HEREDOC_{n}__{line[end:]}"
         out.append(line)
-    return "\n".join(out), ["\n".join(b) for b in bodies]
+    return "\n".join(out), {n: "\n".join(b) for n, b in bodies.items()}
+
+
+def substitution_end(s, j):
+    """Index of the `)` that ends the `$(` whose body starts at s[j]. The shell reads that body as a command line of
+    its own, so a quoted, escaped or commented paren doesn't count, nor one inside backticks or nested quotes. Where
+    bash and zsh end a body at different parens (a `)` inside ${…}, a `case` pattern's `)`), the guard can't know
+    which shell runs it and raises ValueError, so it asks; an unclosed `$(` raises too (the shell refuses it).
+    Counting every paren (before 2026-12-07) closed `"$(echo a #)⏎git push --force …)"` at the comment and read the
+    push as text inside the outer quotes, while bash ran it."""
+    depth, n, body = 1, len(s), j
+    while j < n:
+        c = s[j]
+        word_start = j == body or s[j - 1] in " \t\n;&|()<>"
+        if c == "\\":
+            j += 2
+        elif c in "'\"`" or s.startswith("$'", j):
+            j = quoted_end(s, j)
+        elif s.startswith("${", j):
+            j = brace_end(s, j)
+        elif c == "#" and word_start:  # a comment, to the end of its line
+            j = s.find("\n", j)
+            if j == -1:
+                raise ValueError("a $( … ) ends inside a comment")
+        elif word_start and re.match(r"case\s", s[j:j + 5]):
+            raise ValueError("`case` inside $( … ): bash and zsh end the body at different parens")
+        else:
+            depth += {"(": 1, ")": -1}.get(c, 0)
+            if depth == 0:
+                return j
+            j += 1
+    raise ValueError("unclosed $(")
+
+
+def quoted_end(s, j):
+    """Index just past the '…', $'…', "…" or `…` that starts at s[j]; ValueError when it never closes. Inside "…"
+    a nested $( … ), ${…} or `…` keeps its own quoting, so a `"` in it doesn't end the string."""
+    n = len(s)
+    if s.startswith("$'", j):  # ANSI-C: a backslash escapes the next character, \' included
+        k = j + 2
+        while k < n and s[k] != "'":
+            k += 2 if s[k] == "\\" else 1
+    elif s[j] == "'":
+        k = s.find("'", j + 1)
+        k = n if k == -1 else k
+    elif s[j] == "`":
+        k = j + 1
+        while k < n and s[k] != "`":
+            k += 2 if s[k] == "\\" else 1
+    else:
+        k = j + 1
+        while k < n and s[k] != '"':
+            if s[k] == "\\":
+                k += 2
+            elif s.startswith("$(", k):
+                k = substitution_end(s, k + 2) + 1
+            elif s.startswith("${", k):
+                k = brace_end(s, k, in_dq=True)
+            elif s[k] == "`":
+                k = quoted_end(s, k)
+            else:
+                k += 1
+    if k >= n:
+        raise ValueError("unclosed quote inside $( … )")
+    return k + 1
+
+
+def brace_end(s, j, in_dq=False):
+    """Index just past the ${…} that starts at s[j]. bash and zsh agree that quotes, escapes, nested ${…} and $( … )
+    and balanced parens inside one keep their own reading (`${sel:+-k "$sel"}`, `${t//./\\\\.}`, `${(f)files}`). They
+    disagree on an unmatched `)` (bash 3.2 ends the $( … ) there, zsh doesn't) and on a `'` inside "${…}" (bash
+    reads a quote, zsh a letter), so those raise ValueError and the guard asks, as does an unclosed one."""
+    k, n, depth = j + 2, len(s), 0
+    while k < n and s[k] != "}":
+        c = s[k]
+        if c == "\\":
+            k += 2
+        elif in_dq and (c == "'" or s.startswith("$'", k)):
+            raise ValueError("a ' inside \"${…}\": bash reads a quote, zsh a letter")
+        elif c in "'\"`" or s.startswith("$'", k):
+            k = quoted_end(s, k)
+        elif s.startswith("${", k):
+            k = brace_end(s, k, in_dq)
+        elif s.startswith("$(", k):
+            k = substitution_end(s, k + 2) + 1
+        else:
+            depth += {"(": 1, ")": -1}.get(c, 0)
+            if depth < 0:
+                raise ValueError("a ) inside ${…}: bash 3.2 ends the $( … ) there, zsh doesn't")
+            k += 1
+    if k >= n or depth:
+        raise ValueError("an unclosed ${…}, or an unclosed ( inside one")
+    return k + 1
 
 
 def extract_substitutions(s):
@@ -150,13 +296,7 @@ def extract_substitutions(s):
                 j = s.find("`", i + 1)
                 j, start = (n if j == -1 else j), i + 1
             else:
-                depth, j = 0, i + 1
-                while j < n:
-                    depth += {"(": 1, ")": -1}.get(s[j], 0)
-                    if depth == 0:
-                        break
-                    j += 1
-                start = i + 2
+                j, start = substitution_end(s, i + 2), i + 2
             inner, nested = extract_substitutions(s[start:j] if not arith else s[i + 3:max(i + 3, j - 1)])
             if not arith:
                 subs.append(inner)
@@ -270,8 +410,20 @@ def segments(cmd):
     lex.whitespace = " \t\r"
     lex.whitespace_split = True
     lex.commenters = ""  # bash comments start only at a word boundary: strip_comments handles them
-    segs, cur = [], []
+    segs, cur, in_cond = [], [], False
     for tok in lex:
+        # `[[ … ]]` holds a condition, not commands (its substitutions were taken out already): `[[ $s =~ ^(A|B)$ ]]`
+        # read A and B as programs. The guard ends it at the first `]]` word, quoted or not; bash ends it at the
+        # first unquoted one, never earlier, so nothing the shell runs is skipped.
+        if in_cond:
+            in_cond = tok != "]]"
+            if not in_cond:
+                cur.append(tok)
+            continue
+        if tok == "[[" and all(t in SKIP_WORDS for t in cur):
+            in_cond = True
+            cur.append(tok)
+            continue
         # `name() {` / `function name() {` defines a shell function: mark it, so its body is checked where it's CALLED
         if tok == "()" and (len(cur) == 1 or (len(cur) == 2 and cur[0] == "function")) and FUNC_NAME.fullmatch(cur[-1]):
             segs.append(["__FUNCDEF__", cur[-1]])
@@ -284,6 +436,8 @@ def segments(cmd):
             cur = []
         else:
             cur.append(tok)
+    if in_cond:
+        raise ValueError("unclosed [[")
     if cur:
         segs.append(cur)
     out = []
@@ -342,12 +496,18 @@ def command_of(words):
         if t in BENIGN_SEGMENT_START:
             return None, [], assigns
         base = t.rsplit("/", 1)[-1]
+        if base in STRING_RUNNERS:
+            return UNSEEN, words[i + 1:], assigns
         if base in WRAPPERS or base in RUNNERS:
             i += 1
-            while i < len(words) and words[i].startswith("-"):
-                i += 1
-            if base == "timeout" and i < len(words):
-                i += 1
+            values, strings = WRAPPER_VALUE_OPTS.get(base, set()), WRAPPER_STRING_OPTS.get(base, set())
+            for skip in (WRAPPER_POSITIONALS.get(base, 0), 0):  # options, the positionals, then options again (`flock f -c …`)
+                while i < len(words) and words[i].startswith("-"):
+                    w = words[i]
+                    if w.split("=", 1)[0] in strings or any(len(o) == 2 and w.startswith(o) for o in strings):
+                        return UNSEEN, words[i + 1:], assigns  # `-S'git push …'` glued counts too
+                    i += 2 if w in values else 1
+                i += skip
             continue
         if base == "pipx" and i + 1 < len(words) and words[i + 1] == "run":
             i += 2
@@ -433,7 +593,8 @@ def check_aws(args, profile_env, ask):
             continue
         pos.append(t)
         i += 1
-    is_prod = PROD_ACCOUNT in (explicit if explicit is not None else (profile_env or ""))
+    chosen = explicit if explicit is not None else (profile_env or "")
+    is_prod = PROD_ACCOUNT in chosen or bool(UNREADABLE.search(chosen))
     if not is_prod or not pos:
         return
     service, op = pos[0], (pos[1] if len(pos) > 1 else "")
@@ -452,7 +613,7 @@ def check_sls(args, env, seg_prod, ask):
     if verb not in SLS_MUTATING or (verb == "invoke" and len(pos) > 1 and pos[1] == "local"):
         return
     stage = values.get("--stage") or values.get("-s") or env.get("STAGE") or ""
-    prod = stage.lower() in PROD_STAGES or env.get("ENV", "").endswith("-prod") or seg_prod
+    prod = stage.lower() in PROD_STAGES or UNREADABLE.search(stage) or env.get("ENV", "").endswith("-prod") or seg_prod
     if prod:
         ask.append(f"`sls {verb}` targeting PROD (stage {stage or env.get('ENV') or 'prod account'})")
 
@@ -477,8 +638,8 @@ def check_gh(args, cur_dir, ask):
         if "--admin" in flags:
             ask.append("`gh pr merge --admin` bypasses branch protection")
             return
-        # Always asks: branch protection and rulesets are unavailable on the free plan (API 403, measured
-        # 2026-10-17), so nothing else stops a merge with a red check. The lookup only informs the prompt.
+        # Branch protection and rulesets are unavailable on the free plan (API 403, measured 2026-10-17), so this
+        # is the only check on a merge: it asks when the checks aren't all green or the base ships to users.
         target = (repo or repo_name(cur_dir) or "").rsplit("/", 1)[-1]
         info = gh_lookup(["pr", "view", *pos[2:3], "--json", "baseRefName,mergeStateStatus", "-q",
                           '.baseRefName + " " + .mergeStateStatus'], repo, cur_dir)
@@ -486,7 +647,7 @@ def check_gh(args, cur_dir, ask):
         if target == WEB_REPO and base in (None, "main"):
             ask.append(f"`gh pr merge` into {WEB_REPO} {base or '(base unknown)'} — its main deploys "
                        "to PROD")
-        else:
+        elif state != "CLEAN" or not base or (target, base) in PROD_ON_MERGE:
             ask.append(f"`gh pr merge` into {target or 'this repo'} {base or '(base unknown)'}: GitHub enforces "
                        f"no review or required check here, so this prompt is the review. Merge state "
                        f"{state or 'unknown'} (CLEAN = all checks green; UNSTABLE = a check failed or is pending)")
@@ -528,10 +689,12 @@ def check_git(args, cur_dir, ask):
     shorts = [a for a in rest if re.fullmatch(r"-[A-Za-z]+", a)]
     if sub == "push":
         pos, flags, _ = positionals(rest, {"-o", "--push-option", "--repo", "--receive-pack", "--exec"})
-        force = (any(f in ("--force", "--mirror", "--delete", "--prune", "--force-if-includes")
-                     or f.startswith("--force-with-lease") for f in flags)
-                 or any("f" in s or "d" in s for s in shorts)
-                 or any(p.startswith(("+", ":")) for p in pos[1:]))
+        hard = (any(f in ("--force", "--mirror", "--delete", "--prune") for f in flags)
+                or any("f" in s or "d" in s for s in shorts)
+                or any(p.startswith(("+", ":")) for p in pos[1:]))
+        lease = any(f.startswith("--force-with-lease") or f == "--force-if-includes" for f in flags)
+        branches = [dest_of(r, d) for r in pos[1:]] or [current_branch(d) or ""]
+        force = hard or (lease and any(not b or b in SHARED_BRANCHES for b in branches))
         if force:
             ask.append("`git push` with force/delete rewrites or deletes remote history")
         if "--no-verify" in flags:
@@ -560,6 +723,24 @@ def write_targets(name, args, redirects):
         targets += plain
     elif name == "dd":
         targets += [a[3:] for a in args if a.startswith("of=")]
+    return targets
+
+
+def lock_restores(name, args, targets, cur_dir, copies):
+    """`targets` less a lock file put back from this command's own byte copy of that same file. `cp <lock> <copy>`
+    records the copy; a later `cp <copy> <lock>` into the same path restores bytes the package manager wrote,
+    which is not a hand edit (a check script putting pubspec.lock back after a Flutter step rewrote it). Any other write to a recorded copy forgets it, so a copy edited in between still counts as
+    writing the lock file. `copies` ({copy path: lock path}) lives for one command line, function bodies included."""
+    for t in targets:
+        copies.pop(resolve(cur_dir, t), None)
+    plain = [a for a in args if not a.startswith("-")]
+    if name != "cp" or len(plain) != 2:
+        return targets
+    src, dst = plain
+    if LOCK_FILE.search(src) and not LOCK_FILE.search(dst):
+        copies[resolve(cur_dir, dst)] = resolve(cur_dir, src)
+    elif LOCK_FILE.search(dst) and copies.get(resolve(cur_dir, src)) == resolve(cur_dir, dst):
+        return [t for t in targets if t != dst]
     return targets
 
 
@@ -609,11 +790,11 @@ def prod_selection(scoped, args):
         elif a.startswith(("--profile=", "--aws-profile=")):
             prof = a.split("=", 1)[1]
     if prof:
-        return "prod" if PROD_ACCOUNT in prof else "nonprod"
+        return "prod" if PROD_ACCOUNT in prof or UNREADABLE.search(prof) else "nonprod"
     stage = next((args[i + 1] for i, a in enumerate(args[:-1]) if a == "--stage"), None) or next(
         (a.split("=", 1)[1] for a in args if a.startswith("--stage=")), None)
     if stage:
-        return "prod" if stage.lower() in PROD_STAGES else "nonprod"
+        return "prod" if stage.lower() in PROD_STAGES or UNREADABLE.search(stage) else "nonprod"
     return None
 
 
@@ -651,12 +832,148 @@ def visible_code(args, bodies, cur_dir, written, shell=False):
     for a in args:
         h = HEREDOC_TOKEN.fullmatch(a)
         if h:
-            return bodies[int(h.group(1))]
+            return bodies.get(int(h.group(1)))
     script = next((a for a in args if not a.startswith("-")), None)
     if script:
         path = resolve(cur_dir, script)
         return written[path] if path in written else read_small(path)
     return None
+
+
+# `eval "$(aws configure export-credentials --profile P [--format env])"` puts P's keys in the environment. Replaced
+# by a marker before parsing: with the PROD profile every later command is treated as running on PROD (keys in the
+# environment beat AWS_PROFILE; only aws's own --profile overrides them), so reads pass and writes still ask; with any
+# other profile it is a no-op. Only where it is a whole command: `eval "$(…)" git push …` runs the push too. The marker can only make commands more PROD, so writing it by hand weakens nothing.
+EXPORT_CREDENTIALS = re.compile(
+    r'\beval\s+("?)\$\(\s*aws\s+configure\s+export-credentials((?:\s+--(?:profile|format)(?:\s+|=)[\w.@-]+)+)\s*\)\1'
+    r'(?=[ \t]*(?:$|[;&|)\n]))')  # eval joins ALL its words into one command line: nothing may follow the $( … )
+PROD_KEYS_MARKER = "__PROD_KEYS__"
+# Scripts on disk whose unseen commands were read and run nothing but a sibling script, pinned by the SHA-256 of
+# their exact bytes, so a new version asks again until someone reads it and pins it (`shasum -a 256 <file>`). The
+# superpowers plugin runs `"${BASH:-bash}" "$here/sdd-…"`; add your own with BASH_GUARD_TRUSTED_SCRIPTS. A rule that read $BASH as bash
+# was dropped in review: a script can assign BASH after bash starts (`BASH=/usr/bin/git; "$BASH" push`).
+TRUSTED_SCRIPTS = {
+    "aed7c6e09fc660417d28898ed975e84651cb9f18f4675141cd475edfb7037f3d":
+        "superpowers 7.0.2 skills/subagent-driven-development/scripts/review-package (read 2026-12-07)",
+    "0f244a12e146393c552ba62069d3eedcc85cb3f76de67b01f4e11219e5ebbcd8":
+        "superpowers 7.0.2 skills/subagent-driven-development/scripts/task-brief (read 2026-12-07)",
+}
+TRUSTED_SCRIPTS.update((h.strip(), "BASH_GUARD_TRUSTED_SCRIPTS")
+                       for h in os.environ.get("BASH_GUARD_TRUSTED_SCRIPTS", "").split(",") if h.strip())
+
+
+def _export_credentials(m, text):
+    opts = dict(re.findall(r"--(profile|format)(?:\s+|=)([\w.@-]+)", m.group(2)))
+    if ("profile" not in opts or opts.get("format", "env") not in ("env", "env-no-export")
+            or not command_start(text, m.start())):
+        return m.group(0)  # not the idiom (or inside quotes, where it would only print the keys): the usual checks
+    return PROD_KEYS_MARKER if PROD_ACCOUNT in opts["profile"] else ":"
+
+
+def command_start(text, pos):
+    """True when text[pos] starts a command outside any quotes. Errs toward False: a `"` inside a $( … ) in double
+    quotes reads as closing them, so the idiom there is left for the usual checks (blocked as unseen)."""
+    quote, i = None, 0
+    while i < pos:
+        c = text[i]
+        if quote == "'":
+            quote = None if c == "'" else quote
+        elif c == "\\":
+            i += 1
+        elif quote == '"':
+            quote = None if c == '"' else quote
+        elif c in "'\"":
+            quote = c
+        i += 1
+    before = text[:pos].rstrip(" \t")
+    return quote is None and (before == "" or before[-1] in ";&|({\n"
+                              or re.search(r"(?:^|[\s;&|(])(?:then|do|else)$", before) is not None)
+
+
+# A command word that is one of the caller's arguments: "$@", $*, ${@:2}, "$1", ${3}. A script or function that forwards
+# its arguments (`with-lock.sh LABEL CMD…`, `retry() { "$@"; }`) runs a command its caller's line shows, so the guard checks
+# every run of those arguments that could be it (after any number of `shift`s) instead of asking (2026-12-07).
+POSITIONAL = re.compile(r"\$(?:[@*]|[1-9]|\{(?:[@*](?::\d+)?|[1-9]\d*)\})")  # not $0: the script or NAME itself
+ALL_ARGS = re.compile(r"\$(?:[@*]|\{[@*](?::\d+)?\})")  # the forms that expand to a run of the arguments
+
+
+def sets_positionals(segs):
+    """True when code assigns its positional parameters (`set -- a b`, `set a b`): its "$@" is then not the caller's."""
+    for seg in segs:
+        if isinstance(seg, tuple):
+            continue
+        name, args, _ = command_of(split_redirects(seg)[0])
+        j = 0
+        while name == "set" and j < len(args):
+            if re.fullmatch(r"[-+][A-Za-z]*o", args[j]):  # -o / -euo / +o take an option name
+                j += 2
+                continue
+            if args[j] == "--" or not args[j].startswith(("-", "+")):
+                return True
+            j += 1
+    return False
+
+
+def shell_positionals(args, shell):
+    """The words a shell's script or -c code gets as "$@" (`bash x.sh a b`, `bash -c CODE NAME a b`); None from a heredoc."""
+    idx = code_index(args, shell)
+    if idx is not None:
+        return args[idx + 2:]
+    if any(HEREDOC_TOKEN.fullmatch(a) for a in args):
+        return None
+    j = next((k for k, a in enumerate(args) if not a.startswith("-")), None)
+    return args[j + 1:] if j is not None else None
+
+
+def call_positionals(args, top, disk):
+    """(words, from_disk) a call passes as "$@": a "$@" among them is the caller's own (all of it: a superset of any
+    shifted rest, which is sound because every run is checked); None when the caller's is unknown. Any other word with
+    a variable stays as written: run as a command it is unseen, like any variable command word."""
+    out = []
+    for a in args:
+        if ALL_ARGS.fullmatch(a):
+            if top is None:
+                return None
+            out += top[0]
+            disk = disk or top[1]
+        else:
+            out.append(a)
+    return out, disk
+
+
+CUSTOM_IFS = "IFS=custom"  # an env key no command can set or clear (keys never hold "="): IFS was assigned
+
+
+def forwarded_lines(word, run_words, rest, custom_ifs=False):
+    """Every command line a positional command word can run: each run of the arguments that could start it, quoted as
+    passed and, for an unquoted expansion, word-split (the guard can't tell "$@" from $@ once parsed). Globbing is not
+    modelled, here as everywhere in the guard."""
+    starts = [run_words[k:] for k in range(len(run_words))] if ALL_ARGS.fullmatch(word) else [[w] for w in run_words]
+    lines = []
+    for run in starts:
+        lines.append(shlex.join(run + rest))
+        split = [w for a in run for w in a.split()]
+        if split != run:
+            lines.append(shlex.join(split + rest))
+    if custom_ifs and starts:  # an unquoted expansion splits on IFS, which this line changed: any split is possible
+        lines.append("$unknown")
+    return lines
+
+
+def code_from_disk(args, cur_dir, written, shell):
+    """True when a shell runs a script file that was on disk before this command (not -c code, a heredoc, or a
+    script this command wrote): its author may not be the agent, so an unseen command in it asks instead of blocking."""
+    if code_index(args, shell) is not None or any(HEREDOC_TOKEN.fullmatch(a) for a in args):
+        return False
+    script = next((a for a in args if not a.startswith("-")), None)
+    return bool(script) and resolve(cur_dir, script) not in written
+
+
+UNSEEN_HINT = ("BLOCKED, not refused: the guard can't see which program `{}` runs (its name is a variable or a $(…) "
+               "output), so nothing was decided about the command. Run it again with the program written as a literal "
+               "path, e.g. `/abs/path/venv/bin/python \"$S/x.py\"`; variables are fine as arguments. For an "
+               "`eval \"$(…)\"`, run the inner command on its own; for PROD keys use exactly "
+               "`eval \"$(aws configure export-credentials --profile <profile> --format env)\"`.")
 
 
 def writes_stacks_map(cmd):
@@ -670,24 +987,39 @@ def writes_stacks_map(cmd):
     return bool(direct or via_var)
 
 
-def analyze(cmd, cwd, depth=0, env0=None):
+def analyze(cmd, cwd, depth=0, env0=None, from_disk=False, prod_keys=False, trusted=False, positionals=None,
+            funcs0=None, bodies0=None):
     deny, ask = [], []
     if FORCE_TRUE.search(cmd) and writes_stacks_map(cmd):
         deny.append("BLOCK: a script that writes stacks-map.js with force: true — never add force: true "
                     "in stacks-map.js.")
     try:
         text, bodies = strip_heredocs(cmd)
+        bodies = {**(bodies0 or {}), **bodies}  # the caller's too: its function bodies may name them
         text = normalize(text)
+        text = EXPORT_CREDENTIALS.sub(lambda m: _export_credentials(m, text), text)
         text, subs = extract_substitutions(text)
         segs = segments(text) + [s for sub in subs for s in segments(normalize(sub))]  # each body in its own context
     except ValueError:
         ask.append("command could not be parsed, so the guard can't check it")
         return deny, ask
-    cur_dir, env, written = cwd, dict(env0 or {}), {}
-    queue, funcs, expansions, i = list(segs), {}, 0, -1
+    cur_dir, env, written, lock_copies = cwd, dict(env0 or {}), {}, {}
+    # functions the caller defined run here too: eval and a forwarded "$@" are the same shell, and a nested shell
+    # may get them by `export -f`; carrying them only ever makes the guard check more (2026-12-07)
+    queue, funcs, expansions, i = list(segs), dict(funcs0 or {}), 0, -1
+    reassigned = sets_positionals(segs)
+    if re.search(r"\bIFS\b", cmd):
+        env[CUSTOM_IFS] = "1"
+    pos_stack = [None if reassigned else positionals]  # (words, from_disk) "$@" holds here, or None when unknown
     while i + 1 < len(queue):
         i += 1
         seg = queue[i]
+        if isinstance(seg, tuple):  # the guard's own marks around a function body; text can't produce a tuple
+            if seg[0] == "args":
+                pos_stack.append(seg[1])
+            else:
+                pos_stack.pop()
+            continue
         if seg[:1] == ["__FUNCDEF__"]:  # store the body; it runs (and is checked) at each call, with the env of that moment
             end = take_function_body(queue, i)
             funcs[seg[1]] = [list(s) for s in queue[i + 1:end]]
@@ -696,18 +1028,51 @@ def analyze(cmd, cwd, depth=0, env0=None):
         words, redirects = split_redirects(seg)
         name, args, assigns = command_of(words)
         targets = write_targets(name, args, redirects)
-        check_writes(targets, cmd, deny)
-        body = next((bodies[int(h.group(1))] for h in map(HEREDOC_TOKEN.fullmatch, words) if h), None)
+        check_writes(lock_restores(name, args, targets, cur_dir, lock_copies), cmd, deny)
+        body = next((bodies.get(int(h.group(1))) for h in map(HEREDOC_TOKEN.fullmatch, words) if h), None)
         if body is not None:  # remember what this segment writes to files, in case a later segment runs it
             written.update((resolve(cur_dir, t), body) for t in targets)
+        if name == PROD_KEYS_MARKER:
+            prod_keys = True
+            continue
         if name == UNSEEN:
-            ask.append("runs a command the guard can't see: its name is a variable or a substitution's output")
+            if trusted:  # a pinned script: its unseen commands were read
+                continue
+            word = words[len(words) - len(args) - 1] if words else ""
+            if POSITIONAL.fullmatch(word) and pos_stack[-1] is not None:  # it runs one of the caller's arguments
+                if depth < 3:
+                    for line in forwarded_lines(word, pos_stack[-1][0], args, CUSTOM_IFS in env):
+                        inner_deny, inner_ask = analyze(line, cur_dir, depth + 1, {**env, **assigns}, pos_stack[-1][1],
+                                                        prod_keys, funcs0=funcs, bodies0=bodies)
+                        deny += inner_deny
+                        ask += inner_ask
+                else:
+                    ask.append("forwards its arguments through too many levels to check")
+                continue
+            if prod_keys or prod_selection({**env, **assigns}, args) == "prod":  # a PROD fact: asks in every mode
+                ask.append(f"`{word}` runs with PROD credentials and its code isn't visible")
+            if from_disk:
+                ask.append("runs a command the guard can't see: its name is a variable or a substitution's output")
+            else:  # the agent wrote it, so the agent can write it plainly: block with the fix instead of asking
+                word = next((w for w in words if "$" in w or "__SUBST__" in w), words[0] if words else "")
+                deny.append(UNSEEN_HINT.format(word.replace("__SUBST__", "$(…)")))
             continue
         if name is None:
             env.update(assigns)  # bare `VAR=x;` — conservatively treat it as reaching the commands that follow
             continue
         scoped = {**env, **assigns}
-        sel = prod_selection(scoped, args)
+        sel = "prod" if prod_keys else prod_selection(scoped, args)
+        if name == "find":  # -exec / -execdir / -ok / -okdir run the words after them, up to `;` or `+`, as a command
+            runs, cur = [], None
+            for a in args:
+                if a in ("-exec", "-execdir", "-ok", "-okdir"):
+                    cur = []
+                    runs.append(cur)
+                elif cur is not None and a in (";", "+"):
+                    cur = None
+                elif cur is not None:
+                    cur.append(a)
+            queue[i + 1:i + 1] = [r for r in runs if r]
         if name in ("cd", "pushd") and args:
             cur_dir = resolve(cur_dir, args[0])
         elif name == "export":
@@ -720,7 +1085,7 @@ def analyze(cmd, cwd, depth=0, env0=None):
                     any(a.lower() in PROD_STAGES for a in args[1:]) or not re.search(r"\b(if|case)\b", content)):
                 env["AWS_PROFILE"] = PROD_ACCOUNT
         elif name == "aws":
-            check_aws(args, scoped.get("AWS_PROFILE") or scoped.get("AWS_DEFAULT_PROFILE"), ask)
+            check_aws(args, PROD_ACCOUNT if prod_keys else scoped.get("AWS_PROFILE") or scoped.get("AWS_DEFAULT_PROFILE"), ask)
         elif name in ("sls", "serverless"):
             check_sls(args, scoped, sel == "prod", ask)
         elif name == "gh":
@@ -732,7 +1097,8 @@ def analyze(cmd, cwd, depth=0, env0=None):
         elif name in funcs:
             if expansions < 25:  # the body runs here; a self-calling function must not loop the guard
                 expansions += 1
-                queue[i + 1:i + 1] = [list(s) for s in funcs[name]]
+                call = None if reassigned else call_positionals(args, pos_stack[-1], from_disk)
+                queue[i + 1:i + 1] = [("args", call)] + [list(s) for s in funcs[name]] + [("end",)]
             continue
         else:
             nested = " ".join(args) if name == "eval" else (
@@ -742,7 +1108,12 @@ def analyze(cmd, cwd, depth=0, env0=None):
                 # outer checks below still apply to it (a deploy script's name and stage, prod-credential writes).
                 # A command word inside it built from a variable or a substitution asks (command_of's UNSEEN).
                 if depth < 3:
-                    inner_deny, inner_ask = analyze(nested, cur_dir, depth + 1, scoped)
+                    disk = from_disk or (name in SHELLS and code_from_disk(args, cur_dir, written, True))
+                    pinned = disk and hashlib.sha256(nested.encode()).hexdigest() in TRUSTED_SCRIPTS
+                    fwd = shell_positionals(args, True) if name in SHELLS else None
+                    fwd = None if fwd is None else call_positionals(fwd, pos_stack[-1], from_disk)
+                    inner_deny, inner_ask = analyze(nested, cur_dir, depth + 1, scoped, disk, prod_keys, pinned, fwd,
+                                                    funcs, bodies)
                     deny += inner_deny
                     ask += inner_ask
                 else:
@@ -767,19 +1138,50 @@ def analyze(cmd, cwd, depth=0, env0=None):
     return deny, ask
 
 
+# What the guard can't read is not a PROD fact: a program named by a variable or $(…), a line it can't parse, nesting
+# past its depth. Where Claude Code checks permissions itself, the guard leaves those to it (since 2026-12-07): in
+# auto mode a classifier model judges each action with the conversation in view, and sees through the variables and
+# parse tricks the guard can't (a block there costs no prompt and no retry the guard caused); in default, acceptEdits
+# and plan the normal permission rules apply. With permissions bypassed, in dontAsk, or with no mode given, nothing
+# else checks, so the guard keeps its own block or ask. Decided here in every mode: PROD credentials, releases,
+# merges, pushes, lock and secret files, stacks-map. A line it couldn't check at all still asks when its text names
+# a PROD or shared-history action, and an unreadable program under PROD credentials asks (analyze adds that).
+DEFER_MODES = {"auto", "default", "acceptEdits", "plan"}
+UNSEEN_REASONS = ("BLOCKED, not refused", "runs a command the guard can't see")
+UNCHECKED_REASONS = ("command could not be parsed", "nests shells too deeply",
+                     "forwards its arguments through too many levels")
+PROD_TEXT = re.compile(PROD_ACCOUNT + r"|\bgh\s+(?:release|pr\s+merge|workflow\s+run|run\s+rerun|api)\b"
+                       r"|--stage[ =]prod|\b(?:sls|serverless)\s+(?:deploy|remove|rollback|invoke)\b"
+                       r"|\bgit\s+push\b|--no-verify|stacks-map|\.lock\b|\.env\b", re.I)
+
+
+def leave_to_claude_code(reasons, cmd):
+    """The reasons a permission mode with its own check drops: everything unseen, and what couldn't be checked unless
+    the line names a PROD or shared-history action."""
+    keep_unchecked = bool(PROD_TEXT.search(cmd))
+    return [r for r in reasons if not (any(u in r for u in UNSEEN_REASONS)
+                                       or (not keep_unchecked and any(u in r for u in UNCHECKED_REASONS)))]
+
+
+def decide(cmd, cwd, mode=None):
+    """(decision, reason) for one command in one permission mode; (None, None) leaves it to Claude Code."""
+    deny, ask = analyze(cmd, cwd)
+    if mode in DEFER_MODES:
+        deny, ask = leave_to_claude_code(deny, cmd), leave_to_claude_code(ask, cmd)
+    if deny:
+        return "deny", " | ".join(dict.fromkeys(deny))
+    if ask:
+        return "ask", "PROD / shared-history gate: " + "; ".join(dict.fromkeys(ask))
+    return None, None
+
+
 def main():
     data = json.load(sys.stdin)
     cmd = (data.get("tool_input") or {}).get("command") or ""
-    deny, ask = analyze(cmd, data.get("cwd") or os.getcwd())
-    if deny:
-        decision, reason = "deny", " | ".join(dict.fromkeys(deny))
-    elif ask:
-        decision = "ask"
-        reason = "PROD / shared-history gate: " + "; ".join(dict.fromkeys(ask))
-    else:
-        return
-    print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": decision,
-                                             "permissionDecisionReason": reason}}))
+    decision, reason = decide(cmd, data.get("cwd") or os.getcwd(), data.get("permission_mode"))
+    if decision:
+        print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": decision,
+                                                 "permissionDecisionReason": reason}}))
 
 
 if __name__ == "__main__":
