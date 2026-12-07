@@ -9,7 +9,7 @@ config="${PROD_GUARD_CONFIG:-${BASH_GUARD_CONFIG:-}}"
 shopt -s nocasematch  # `--stage PROD` must reach the guard like `--stage prod`
 hit=0
 case "$in" in
-  *"$acct"*|*prod*|*release*|*workflow*|*merge*|*push*|*rerun*|*commit*|*.env*|*stacks-map*|*key.properties*|*.pem*|*.p12*|*.keystore*|*.jks*|*certs/*|*lock*) hit=1 ;;
+  *"$acct"*|*prod*|*release*|*workflow*|*merge*|*push*|*rerun*|*commit*|*.env*|*stacks-map*|*key.properties*|*.pem*|*.p12*|*.keystore*|*.jks*|*certs/*|*lock*|*publish*|*twine*|*"gem push"*|*yank*|*"gh secret"*|*"gh variable"*) hit=1 ;;
 esac
 if [ "$hit" = 0 ]; then
   for f in "$HOME/.claude/prod-guard.json" ${CLAUDE_PROJECT_DIR:+"$CLAUDE_PROJECT_DIR/.claude/prod-guard.json"} \
@@ -20,6 +20,8 @@ if [ "$hit" = 0 ]; then
         + (if .kubernetes then ["kubectl", "helm", "oc "] else [] end)
         + (if .terraform then ["terraform", "tofu", "terragrunt"] else [] end)
         + (if .databases then ["psql", "mysql", "mariadb", "mongosh", "mongo"] else [] end)
+        + (if .gcp then ["gcloud", "gsutil", "bq "] else [] end) + (if .pulumi then ["pulumi"] else [] end)
+        + (if .docker then ["docker", "podman"] else [] end) + (if .supabase then ["supabase"] else [] end)
         + ((.deploy_commands // []) | map(split(" ")[0])) | .[]' "$f" 2>/dev/null) || { hit=1; break; }
     while IFS= read -r w; do
       if [ -n "$w" ]; then

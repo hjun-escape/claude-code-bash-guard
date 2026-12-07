@@ -1,22 +1,74 @@
 {
   "$schema": "https://raw.githubusercontent.com/hjun-escape/prod-guard/main/prod-guard.schema.json",
   "aws": {
-    "prod_accounts": ["123456789012"],
-    "prod_profiles": ["acme-prod"]
+    "prod_accounts": [
+      "123456789012"
+    ],
+    "prod_profiles": [
+      "acme-prod"
+    ]
   },
   "kubernetes": {
-    "prod_contexts": ["prod-eks", "arn:aws:eks:us-east-1:123456789012:cluster/prod"]
+    "prod_contexts": [
+      "prod-eks",
+      "arn:aws:eks:us-east-1:123456789012:cluster/prod"
+    ]
   },
   "terraform": {
-    "prod_workspaces": ["prod"],
-    "prod_dirs": ["infra/prod"]
+    "prod_workspaces": [
+      "prod"
+    ],
+    "prod_dirs": [
+      "infra/prod"
+    ]
   },
   "databases": {
-    "prod_hosts": ["db.prod.acme.internal"],
-    "prod_url_vars": ["PROD_DATABASE_URL"]
+    "prod_hosts": [
+      "db.prod.acme.internal"
+    ],
+    "prod_url_vars": [
+      "PROD_DATABASE_URL"
+    ]
   },
-  "deploy_commands": ["vercel --prod", "fly deploy", "firebase deploy", "netlify deploy --prod"],
-  "protected_repos": ["web_app"],
-  "prod_on_merge": ["docs-site:main"],
-  "trusted_scripts": []
+  "deploy_commands": [
+    "vercel --prod",
+    "fly deploy",
+    "firebase deploy",
+    "netlify deploy --prod"
+  ],
+  "protected_repos": [
+    "web_app"
+  ],
+  "prod_on_merge": [
+    "docs-site:main"
+  ],
+  "trusted_scripts": [],
+  "gcp": {
+    "prod_projects": [
+      "acme-prod-123"
+    ]
+  },
+  "pulumi": {
+    "prod_stacks": [
+      "prod"
+    ]
+  },
+  "docker": {
+    "prod_images": [
+      "ghcr.io/acme/*",
+      "123456789012.dkr.ecr.*.amazonaws.com/*"
+    ]
+  },
+  "supabase": {
+    "prod_project_refs": [
+      "abcdefghijklmnopqrst"
+    ]
+  },
+  "mcp": {
+    "prod_servers": [
+      "postgres-prod"
+    ],
+    "read_tools": []
+  },
+  "strict": false
 }

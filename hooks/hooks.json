@@ -1,11 +1,35 @@
 {
-  "description": "prod-guard: ask before PROD writes, deploys, releases and shared-history changes made through Bash",
+  "description": "prod-guard: ask before PROD writes, deploys, releases and shared-history changes (Bash, Edit/Write, MCP)",
   "hooks": {
     "PreToolUse": [
       {
         "matcher": "Bash",
         "hooks": [
-          { "type": "command", "command": "bash \"${CLAUDE_PLUGIN_ROOT}/prod-guard.sh\"", "timeout": 30 }
+          {
+            "type": "command",
+            "command": "bash \"${CLAUDE_PLUGIN_ROOT}/prod-guard.sh\"",
+            "timeout": 30
+          }
+        ]
+      },
+      {
+        "matcher": "Edit|Write|MultiEdit|NotebookEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash \"${CLAUDE_PLUGIN_ROOT}/prod-guard.sh\"",
+            "timeout": 30
+          }
+        ]
+      },
+      {
+        "matcher": "mcp__.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash \"${CLAUDE_PLUGIN_ROOT}/prod-guard.sh\"",
+            "timeout": 30
+          }
         ]
       }
     ]

@@ -1,5 +1,22 @@
 # Changelog
 
+## 1.1.0
+
+- **`init`** (`/prod-guard:init`): drafts `prod-guard.json` from PROD-named AWS profiles and their account ids, kube
+  contexts, gcloud configurations, database URL variable names, Terraform folders and workspaces, Pulumi stacks and
+  deploy files; shows it, then `--write` merges it into the file that's there. It reads names, never secret values.
+- **Edit/Write and MCP**: the plugin also checks Edit, Write, MultiEdit and NotebookEdit (the secret- and lock-file rules
+  Bash writes have) and `mcp__*` tools: on a PROD MCP server (`mcp.prod_servers`), a tool that isn't a read asks, and so
+  does a read tool carrying writing SQL.
+- **New providers**: Google Cloud (`gcloud`, `gsutil`, `bq`) in PROD projects, Pulumi PROD stacks, `docker push` of
+  PROD images, Supabase PROD projects; publishing a package (`npm`/`pnpm`/`yarn`/`cargo`/`poetry`/`uv`/`lerna`/
+  `changeset` publish, `twine upload`, `gem push`) and `gh secret`/`gh variable` changes always ask.
+- **`strict`** (`"strict": true` or `PROD_GUARD_STRICT=1`): also asks on a push whose flag or branch is in a variable,
+  and makes an env file sourced from a path the guard can't read count as PROD.
+- Plain `.env` (and `.env.*`, except templates like `.env.example`) is a secrets file; file rules ignore case, as macOS
+  paths do. `. file` is read as `source file` (it was ignored before).
+- 534 test cases and 202 mutants.
+
 ## 1.0.0
 
 - **Renamed to prod-guard** (the repo, the plugin, its commands, `prod-guard.json`, `PROD_GUARD_*`). The pre-1.0
