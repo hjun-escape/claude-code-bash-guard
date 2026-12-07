@@ -122,6 +122,13 @@ Copy `prod-guard.sh` and `prod_guard.py` into your project's `.claude/hooks/` an
 
 Requires Python 3.10+, `jq` and, for merge states, the GitHub CLI. `prod-guard.sh` is a fast path: Python only starts when the command mentions a trigger word or a name from your config, so an ordinary command costs about 4 ms (about 12 ms with a config file, which `jq` reads). If the guard itself crashes on a candidate command, it asks rather than silently allowing.
 
+## What it reads, runs and sends
+
+- **Reads:** the tool call Claude Code hands the hook (the command; the file path and new text of an edit; an MCP tool's name and arguments), your `prod-guard.json` files, and what a decision depends on: the current context in `$KUBECONFIG` or `~/.kube/config`, the active gcloud configuration, `.terraform/environment`, `supabase/.temp/project-ref`, and script files a command runs (to see whether their code writes to AWS). `replay` reads your Claude Code transcripts in `~/.claude/projects`. `init` reads profile names and account ids in `~/.aws/config`, kube context names, gcloud configurations, the names (never the values) of environment variables, and file names in the project.
+- **Runs:** `jq` (the fast path), `python3` (the guard), `git` (a repo's name and current branch) and `gh` (a pull request's merge state, a workflow run's name). `gh` is the only network access, through your own GitHub CLI login, to GitHub.
+- **Writes:** nothing, unless you set `PROD_GUARD_LOG` or `PROD_GUARD_LOG_ONLY` (a local log of asks and blocks) or run `init --write` (your `prod-guard.json`).
+- **Sends:** nothing anywhere else. No telemetry, no other network calls.
+
 ## Tested like production code
 
 ```bash
