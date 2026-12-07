@@ -122,7 +122,7 @@ Copy `bash-guard.sh` and `bash_guard.py` into your project's `.claude/hooks/` an
 }
 ```
 
-Requires Python 3.9+, `jq` and, for merge states, the GitHub CLI. `bash-guard.sh` is a fast path: Python only starts when the command mentions a trigger word or a name from your config, so an ordinary command costs about 4 ms (about 12 ms with a config file, which `jq` reads). If the guard itself crashes on a candidate command, it asks rather than silently allowing.
+Requires Python 3.10+, `jq` and, for merge states, the GitHub CLI. `bash-guard.sh` is a fast path: Python only starts when the command mentions a trigger word or a name from your config, so an ordinary command costs about 4 ms (about 12 ms with a config file, which `jq` reads). If the guard itself crashes on a candidate command, it asks rather than silently allowing.
 
 ## Tested like production code
 
@@ -131,7 +131,7 @@ python3 test_bash_guard.py      # 450 cases
 python3 mutate_bash_guard.py    # 160 mutants, all killed
 ```
 
-The table cases are mostly replays of real commands the guard once got wrong in either direction. Each mutant removes or bends one rule ("kube contexts ignored", "invisible statements pass", "wrapper option values read as the command"…), and the tests must fail for every one: a mutant that survives is a rule with no test protecting it. CI runs both on Ubuntu and macOS (bash 3.2) with Python 3.9 and 3.13. [DESIGN.md](DESIGN.md) covers how it parses the shell and the nine review rounds that shaped it.
+The table cases are mostly replays of real commands the guard once got wrong in either direction. Each mutant removes or bends one rule ("kube contexts ignored", "invisible statements pass", "wrapper option values read as the command"…), and the tests must fail for every one: a mutant that survives is a rule with no test protecting it. CI runs both on Ubuntu and macOS (bash 3.2) with Python 3.10 and 3.14. [DESIGN.md](DESIGN.md) covers how it parses the shell and the nine review rounds that shaped it.
 
 ## Limits
 

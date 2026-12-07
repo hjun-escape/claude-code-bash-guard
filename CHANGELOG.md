@@ -12,7 +12,8 @@
   one command's decision and why. **`doctor`**: the loaded config and what it detects here.
 - **Log-only mode** (`BASH_GUARD_LOG_ONLY=1`) and a decision log (`BASH_GUARD_LOG`).
 - A broken or misspelled config makes every command ask until it's fixed.
-- CI on Ubuntu and macOS, Python 3.9 and 3.13; 450 test cases and 160 mutants.
+- CI on Ubuntu and macOS, Python 3.10 and 3.14; 450 test cases and 160 mutants. Python 3.10 or later is required
+  (3.9 is end-of-life and no longer on the CI images).
 
 ## 0.9 (2026-12-07)
 
